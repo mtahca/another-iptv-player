@@ -311,7 +311,7 @@ struct CachedImage: View {
         #if os(macOS)
         let scale = NSScreen.main?.backingScaleFactor ?? 2
         #else
-        let scale = UIScreen.main.scale
+        let scale = ActiveWindowScreen.scale
         #endif
         switch loadProfile {
         case .shelf, .standard, .grid:

@@ -2053,7 +2053,7 @@ final class VideoPlayerController: ObservableObject {
       displayArtist = p.title
     } else {
       displayTitle = p.title
-      displayArtist = p.subtitle ?? "Another IPTV Player"
+      displayArtist = p.subtitle ?? "Odin Stream"
     }
 
     let fields = VideoPlayerControllerLogic.NowPlayingFields(

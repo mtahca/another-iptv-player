@@ -82,26 +82,63 @@ struct PlayerControlCenterStyleEdgeSliders: View {
 final class ScreenBrightnessModel: ObservableObject {
   /// 0...1. Follows changes made outside the app through `brightnessDidChange`.
   @Published private(set) var brightness: CGFloat
+  /// Non-zero only when the active display ignores programmatic `UIScreen.brightness`
+  /// writes (for example on multi-display / foldable Duo modes or Simulator).
+  @Published private(set) var softwareDimmingOpacity: Double = 0
 
+  /// The `UIScreen` currently hosting the player window (updated on display changes,
+  /// including iPhone Duo outer/inner screen transitions).
+  private weak var attachedScreen: UIScreen?
   /// System brightness before the app's first in-player adjustment; restored on teardown
   /// so leaving the player never strands the whole device at the in-video level.
   private var brightnessToRestore: CGFloat?
+  /// Screen that received the override, so teardown restores the same screen.
+  private weak var screenToRestore: UIScreen?
   /// The level the app last wrote while its override is active. The change
   /// notification carries no author, so this is how an echo of the app's own write is
   /// told from a change made elsewhere (Control Center, Settings, the system).
   private var lastAppWrittenBrightness: CGFloat?
+  /// Set when programmatic writes to `activeScreen.brightness` have no effect on the
+  /// hardware backlight, engaging the smooth software dimming fallback overlay.
+  private var usesSoftwareDimmingFallback = false
+  private var softwareFallbackBaseline: CGFloat = 1
+  private var hardwareVerifyTask: Task<Void, Never>?
   private var brightnessObservation: AnyCancellable?
 
+  private var activeScreen: UIScreen? {
+    attachedScreen ?? ActiveWindowScreen.current
+  }
+
   init() {
-    brightness = UIScreen.main.brightness
+    let initial = ActiveWindowScreen.current?.brightness ?? 0.5
+    brightness = initial
+    softwareFallbackBaseline = initial
     brightnessObservation = NotificationCenter.default
       .publisher(for: UIScreen.brightnessDidChangeNotification)
       .receive(on: DispatchQueue.main)
-      .sink { [weak self] _ in
+      .sink { [weak self] notification in
         guard let self else { return }
-        // Guarded: the notification also echoes the app's own writes, and
-        // `@Published` announces a change even for an equal value.
-        let current = UIScreen.main.brightness
+        let currentScreen = self.activeScreen
+        if let notifiedScreen = notification.object as? UIScreen,
+           let currentScreen,
+           notifiedScreen !== currentScreen {
+          return
+        }
+        guard let current = currentScreen?.brightness else { return }
+        // Hardware brightness did respond to our write: disable any software fallback.
+        if let lastWritten = self.lastAppWrittenBrightness,
+           !ScreenBrightnessOverridePolicy.isExternalChange(
+             current: current, lastAppWritten: lastWritten
+           ) {
+          self.hardwareVerifyTask?.cancel()
+          self.hardwareVerifyTask = nil
+          if self.usesSoftwareDimmingFallback {
+            self.usesSoftwareDimmingFallback = false
+          }
+          if self.softwareDimmingOpacity != 0 {
+            self.softwareDimmingOpacity = 0
+          }
+        }
         // A level the app did not write is the user's (or the system's) choice: the
         // override is over, and nothing puts the old level back on top of it later.
         if self.brightnessToRestore != nil,
@@ -109,33 +146,229 @@ final class ScreenBrightnessModel: ObservableObject {
              current: current, lastAppWritten: self.lastAppWrittenBrightness
            ) {
           self.brightnessToRestore = nil
+          self.screenToRestore = nil
           self.lastAppWrittenBrightness = nil
+          self.usesSoftwareDimmingFallback = false
+          if self.softwareDimmingOpacity != 0 {
+            self.softwareDimmingOpacity = 0
+          }
         }
-        if self.brightness != current { self.brightness = current }
+        if !self.usesSoftwareDimmingFallback, self.brightness != current {
+          self.brightness = current
+        }
       }
+  }
+
+  deinit {
+    hardwareVerifyTask?.cancel()
+  }
+
+  /// Binds this model to the player window's live `UIScreen` (essential on iPhone Duo
+  /// when folding/unfolding between outer and inner displays).
+  func attach(screen: UIScreen?) {
+    guard let screen, screen !== attachedScreen else { return }
+    let previousScreen = attachedScreen
+    attachedScreen = screen
+    hardwareVerifyTask?.cancel()
+    hardwareVerifyTask = nil
+
+    if let restore = brightnessToRestore,
+       let previousScreen,
+       previousScreen !== screen {
+      // Restore the old display before switching override tracking to the new display.
+      previousScreen.brightness = restore
+      brightnessToRestore = screen.brightness
+      screenToRestore = screen
+      usesSoftwareDimmingFallback = false
+      softwareFallbackBaseline = screen.brightness
+      applyBrightness(brightness, to: screen)
+    } else if brightnessToRestore == nil {
+      usesSoftwareDimmingFallback = false
+      softwareFallbackBaseline = screen.brightness
+      if softwareDimmingOpacity != 0 { softwareDimmingOpacity = 0 }
+      if brightness != screen.brightness { brightness = screen.brightness }
+    }
   }
 
   /// Sets the screen brightness and publishes it.
   func setBrightness(_ value: CGFloat) {
     let clamped = min(max(value, 0), 1)
-    if brightnessToRestore == nil {
-      brightnessToRestore = UIScreen.main.brightness
+    let screen = activeScreen
+    if brightnessToRestore == nil, let screen {
+      brightnessToRestore = screen.brightness
+      screenToRestore = screen
+      softwareFallbackBaseline = screen.brightness
     }
     // Before the write: its echo is compared against this.
     lastAppWrittenBrightness = clamped
-    UIScreen.main.brightness = clamped
+    if let screen {
+      applyBrightness(clamped, to: screen)
+    } else {
+      usesSoftwareDimmingFallback = true
+      updateSoftwareDimming(for: clamped)
+    }
     if brightness != clamped { brightness = clamped }
+  }
+
+  private func applyBrightness(_ clamped: CGFloat, to screen: UIScreen) {
+    let beforeWrite = screen.brightness
+    screen.brightness = clamped
+    let afterWrite = screen.brightness
+
+    if !ScreenBrightnessFallbackPolicy.hardwareWriteIgnored(
+      before: beforeWrite, after: afterWrite, target: clamped
+    ) {
+      if abs(afterWrite - clamped) <= ScreenBrightnessFallbackPolicy.syncConfirmationTolerance {
+        hardwareVerifyTask?.cancel()
+        hardwareVerifyTask = nil
+        usesSoftwareDimmingFallback = false
+        if softwareDimmingOpacity != 0 { softwareDimmingOpacity = 0 }
+      } else if usesSoftwareDimmingFallback {
+        updateSoftwareDimming(for: clamped)
+      }
+      return
+    }
+
+    if usesSoftwareDimmingFallback {
+      updateSoftwareDimming(for: clamped)
+      return
+    }
+
+    // Give hardware brightness a short settle window in case the display updates
+    // asynchronously; do NOT cancel an already-running check on subsequent drag frames
+    // so the fallback activates smoothly mid-drag if the display is unresponsive.
+    guard hardwareVerifyTask == nil else { return }
+    let baselineAtCheckStart = beforeWrite
+    let expectedTarget = clamped
+    hardwareVerifyTask = Task { @MainActor [weak self, weak screen] in
+      try? await Task.sleep(nanoseconds: 140_000_000)
+      guard !Task.isCancelled, let self, let screen else { return }
+      self.hardwareVerifyTask = nil
+      let currentTarget = self.lastAppWrittenBrightness ?? expectedTarget
+      if ScreenBrightnessFallbackPolicy.hardwareWriteIgnored(
+        before: baselineAtCheckStart, after: screen.brightness, target: currentTarget
+      ) {
+        self.usesSoftwareDimmingFallback = true
+        self.softwareFallbackBaseline = screen.brightness
+        self.updateSoftwareDimming(for: currentTarget)
+      }
+    }
+  }
+
+  private func updateSoftwareDimming(for target: CGFloat) {
+    let next = ScreenBrightnessFallbackPolicy.softwareDimmingOpacity(
+      for: target,
+      hardwareBaseline: softwareFallbackBaseline
+    )
+    if abs(softwareDimmingOpacity - next) > 0.001 {
+      softwareDimmingOpacity = next
+    }
   }
 
   /// Puts back the brightness the device had before the first in-player adjustment.
   /// Called when the player is torn down or minimized; a no-op if nothing was adjusted,
   /// or if the level was changed outside the app since.
   func restoreBrightnessIfAdjusted() {
+    hardwareVerifyTask?.cancel()
+    hardwareVerifyTask = nil
+    usesSoftwareDimmingFallback = false
+    if softwareDimmingOpacity != 0 { softwareDimmingOpacity = 0 }
     guard let restore = brightnessToRestore else { return }
+    let screen = screenToRestore ?? activeScreen
     brightnessToRestore = nil
+    screenToRestore = nil
     lastAppWrittenBrightness = nil
-    UIScreen.main.brightness = restore
+    screen?.brightness = restore
     if brightness != restore { brightness = restore }
+  }
+}
+
+/// Decides when a display ignored a programmatic `UIScreen.brightness` write and maps
+/// the slider position to a fallback software dimming overlay opacity.
+nonisolated enum ScreenBrightnessFallbackPolicy {
+  static let minimumRequestedDelta: CGFloat = 0.04
+  static let unchangedTolerance: CGFloat = 0.005
+  static let syncConfirmationTolerance: CGFloat = 0.03
+  static let maximumDimmingOpacity: Double = 0.85
+
+  static func hardwareWriteIgnored(
+    before: CGFloat,
+    after: CGFloat,
+    target: CGFloat
+  ) -> Bool {
+    let requestedDelta = abs(target - before)
+    guard requestedDelta >= minimumRequestedDelta else { return false }
+    return abs(after - before) <= unchangedTolerance
+      && abs(after - target) > syncConfirmationTolerance
+  }
+
+  static func softwareDimmingOpacity(
+    for target: CGFloat,
+    hardwareBaseline: CGFloat
+  ) -> Double {
+    let clampedTarget = min(max(target, 0), 1)
+    let baseline = min(max(hardwareBaseline, 0.05), 1)
+    guard clampedTarget < baseline else { return 0 }
+    let fraction = Double((baseline - clampedTarget) / baseline)
+    return min(max(fraction * maximumDimmingOpacity, 0), maximumDimmingOpacity)
+  }
+}
+
+/// Lightweight UIKit bridge that keeps `ScreenBrightnessModel` attached to the player
+/// window's current `UIScreen` across iPhone Duo outer/inner screen transitions.
+struct PlayerWindowScreenObserver: UIViewRepresentable {
+  let brightness: ScreenBrightnessModel
+
+  func makeUIView(context: Context) -> ObserverView {
+    let view = ObserverView()
+    view.isUserInteractionEnabled = false
+    view.backgroundColor = .clear
+    view.onScreenChanged = { [weak brightness] screen in
+      brightness?.attach(screen: screen)
+    }
+    return view
+  }
+
+  func updateUIView(_ uiView: ObserverView, context: Context) {
+    uiView.onScreenChanged = { [weak brightness] screen in
+      brightness?.attach(screen: screen)
+    }
+    uiView.reportCurrentScreen()
+  }
+
+  final class ObserverView: UIView {
+    var onScreenChanged: ((UIScreen?) -> Void)?
+
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      reportCurrentScreen()
+    }
+
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      reportCurrentScreen()
+    }
+
+    func reportCurrentScreen() {
+      guard let screen = window?.windowScene?.screen else { return }
+      onScreenChanged?(screen)
+    }
+  }
+}
+
+/// Draws the fallback software dimmer above the video surface when hardware brightness
+/// control is unavailable on the active display. Observes `brightness` locally so drags
+/// do not re-run `PlayerView.body`.
+struct PlayerSoftwareDimmingLayer: View {
+  @ObservedObject var brightness: ScreenBrightnessModel
+
+  var body: some View {
+    if brightness.softwareDimmingOpacity > 0.001 {
+      Color.black
+        .opacity(brightness.softwareDimmingOpacity)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
   }
 }
 

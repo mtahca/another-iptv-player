@@ -157,7 +157,7 @@ private struct SupportForm: View {
         let metadata = "App: \(version) (\(build))\niOS: \(UIDevice.current.systemVersion)\nDevice: \(UIDevice.current.model)\nDate: \(ISO8601DateFormatter().string(from: Date()))"
         let description = message.trimmingCharacters(in: .whitespacesAndNewlines)
         return SupportReport(
-            subject: "[Another IPTV Player • iOS] \(L(isIssue ? "support.report" : "support.contact"))",
+            subject: "[Odin Stream • iOS] \(L(isIssue ? "support.report" : "support.contact"))",
             body: (description.isEmpty ? L("support.message.hint") : description) + "\n\n---\n" + metadata,
             diagnostics: isIssue && includeDiagnostics ? snapshot?.text : nil
         )

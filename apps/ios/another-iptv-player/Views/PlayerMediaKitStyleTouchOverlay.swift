@@ -380,6 +380,9 @@ struct PlayerMediaKitStyleTouchOverlay: UIViewRepresentable {
   var isHideTapEnabled: Bool = true
   /// True on seekable, non-live content: a second tap on the same outer side then seeks.
   var isDoubleTapSeekEnabled: Bool = false
+  /// True when double-tapping a non-seek target (anywhere on Live TV, or centre zone on
+  /// VOD) should dismiss the player back to the list.
+  var isDoubleTapCloseEnabled: Bool = false
   /// True while something drawn over the player (the live channel panel) is waiting for
   /// a tap on the video to close it: the tap then only runs `onVideoSurfaceTap` and
   /// leaves the chrome as it is.
@@ -397,6 +400,7 @@ struct PlayerMediaKitStyleTouchOverlay: UIViewRepresentable {
   /// The pinch was cancelled instead of ended. Falls back to `onVideoPinchEnded`.
   var onVideoPinchCancelled: (() -> Void)? = nil
   var onDoubleTapSeek: ((PlayerDoubleTapSeekPolicy.Side) -> Void)? = nil
+  var onDoubleTapClose: (() -> Void)? = nil
   /// A tap on a seek side is about to reveal the hidden chrome. It may be the first
   /// half of a double tap: the owner keeps the chrome from taking touches for
   /// `PlayerDoubleTapSeekPolicy.maximumInterval`, so the second tap lands here and not
@@ -419,8 +423,10 @@ struct PlayerMediaKitStyleTouchOverlay: UIViewRepresentable {
     )
     coordinator.onVideoPinchCancelled = onVideoPinchCancelled ?? onVideoPinchEnded
     coordinator.isDoubleTapSeekEnabled = isDoubleTapSeekEnabled
+    coordinator.isDoubleTapCloseEnabled = isDoubleTapCloseEnabled
     coordinator.isSurfaceTapExclusive = isSurfaceTapExclusive
     coordinator.onDoubleTapSeek = onDoubleTapSeek
+    coordinator.onDoubleTapClose = onDoubleTapClose
     coordinator.onSideTapRevealsChrome = onSideTapRevealsChrome
     return coordinator
   }
@@ -445,8 +451,10 @@ struct PlayerMediaKitStyleTouchOverlay: UIViewRepresentable {
     context.coordinator.onVideoSurfaceTap = onVideoSurfaceTap
     context.coordinator.onVideoPinchCancelled = onVideoPinchCancelled ?? onVideoPinchEnded
     context.coordinator.isDoubleTapSeekEnabled = isDoubleTapSeekEnabled
+    context.coordinator.isDoubleTapCloseEnabled = isDoubleTapCloseEnabled
     context.coordinator.isSurfaceTapExclusive = isSurfaceTapExclusive
     context.coordinator.onDoubleTapSeek = onDoubleTapSeek
+    context.coordinator.onDoubleTapClose = onDoubleTapClose
     context.coordinator.onSideTapRevealsChrome = onSideTapRevealsChrome
     uiView.videoZoomScale = videoZoomScale
     uiView.enableSpeedHold = isSpeedHoldEnabled && !isSeekDisabled && videoZoomScale <= 1.02
@@ -474,9 +482,11 @@ struct PlayerMediaKitStyleTouchOverlay: UIViewRepresentable {
     var onVideoSurfaceTap: (() -> Void)?
     var onVideoPinchCancelled: () -> Void = {}
     var isDoubleTapSeekEnabled = false
+    var isDoubleTapCloseEnabled = false
     /// See `PlayerMediaKitStyleTouchOverlay.isSurfaceTapExclusive`.
     var isSurfaceTapExclusive = false
     var onDoubleTapSeek: ((PlayerDoubleTapSeekPolicy.Side) -> Void)?
+    var onDoubleTapClose: (() -> Void)?
     /// See `PlayerMediaKitStyleTouchOverlay.onSideTapRevealsChrome`.
     var onSideTapRevealsChrome: (() -> Void)?
     private var tapTracker = PlayerDoubleTapSeekPolicy.Tracker()
@@ -534,17 +544,28 @@ struct PlayerMediaKitStyleTouchOverlay: UIViewRepresentable {
     /// first tap has been taken back and this tap must not toggle the chrome.
     /// Gesture actions arrive on the main thread.
     func consumeTapAsSeek(atX x: CGFloat, width: CGFloat) -> Bool {
+      if isSurfaceTapExclusive {
+        tapTracker.reset()
+        return false
+      }
       let side = PlayerDoubleTapSeekPolicy.side(atX: x, width: width)
       let seekEnabled = isDoubleTapSeekEnabled && onDoubleTapSeek != nil
+      let closeEnabled = isDoubleTapCloseEnabled && onDoubleTapClose != nil
       let now = ProcessInfo.processInfo.systemUptime
-      let action = tapTracker.register(side: side, at: now, seekEnabled: seekEnabled)
+      let action = tapTracker.register(
+        side: side,
+        at: now,
+        seekEnabled: seekEnabled,
+        closeOnDoubleTap: closeEnabled
+      )
       switch action {
       case .toggleChrome:
         chromeBeforeLastTap = showControls.wrappedValue
         // This tap is about to reveal the chrome and may be the first half of a
-        // double tap: the controls that fade in under the finger must not take the
-        // second one (see `onSideTapRevealsChrome`).
-        if seekEnabled, side != nil, !showControls.wrappedValue, !isSurfaceTapExclusive {
+        // double tap (seek on outer sides, or close on centre / live TV): the controls
+        // that fade in under the finger must not swallow the second tap.
+        let canPairSecondTap = (seekEnabled && side != nil) || closeEnabled
+        if canPairSecondTap, !showControls.wrappedValue, !isSurfaceTapExclusive {
           chromeTapShieldDeadline = now + PlayerDoubleTapSeekPolicy.maximumInterval
           onSideTapRevealsChrome?()
         }
@@ -559,6 +580,16 @@ struct PlayerMediaKitStyleTouchOverlay: UIViewRepresentable {
         // Keep visible controls up while the taps go on.
         if showControls.wrappedValue { onResetTimer() }
         onDoubleTapSeek?(side)
+        return true
+      case .dismiss(let undoChromeToggle):
+        if undoChromeToggle, let previous = chromeBeforeLastTap,
+           showControls.wrappedValue != previous {
+          setShowControlsAnimated(previous)
+          if !previous { onInvalidateTimer() }
+        }
+        chromeBeforeLastTap = nil
+        chromeTapShieldDeadline = 0
+        onDoubleTapClose?()
         return true
       }
     }

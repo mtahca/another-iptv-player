@@ -347,7 +347,7 @@ extension PosterMetrics {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let windows = scenes.flatMap(\.windows)
         let size = (windows.first(where: \.isKeyWindow) ?? windows.first)?.bounds.size ?? .zero
-        return size.width > 0 && size.height > 0 ? size : UIScreen.main.bounds.size
+        return size.width > 0 && size.height > 0 ? size : ActiveWindowScreen.bounds.size
     }
 }
 

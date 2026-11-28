@@ -609,7 +609,7 @@ struct LiveCategoryShelfRow: View, Equatable {
         ListImagePrefetch.headCount(
             itemWidth: posterMetrics.liveShelfLabelWidth,
             spacing: Self.cardSpacing,
-            containerWidth: UIScreen.main.bounds.width
+            containerWidth: ActiveWindowScreen.bounds.width
         )
     }
 

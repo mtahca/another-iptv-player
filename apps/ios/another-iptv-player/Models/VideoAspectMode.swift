@@ -146,6 +146,9 @@ struct PlayerDoubleTapSeekPolicy {
     /// `undoChromeToggle` is true for the tap that turns a single tap into a seek:
     /// the chrome change made by the first tap has to be taken back.
     case seek(Side, undoChromeToggle: Bool)
+    /// Double-tap on a non-seek target (anywhere on Live TV, or centre zone on VOD)
+    /// closes the player and returns to the list.
+    case dismiss(undoChromeToggle: Bool)
   }
 
   /// Share of the width, from each edge, that counts as a seek zone.
@@ -172,15 +175,22 @@ struct PlayerDoubleTapSeekPolicy {
     return showing.seconds + jumpSeconds
   }
 
-  /// Turns the stream of single taps into chrome toggles and seeks.
+  /// Turns the stream of single taps into chrome toggles, seeks, and double-tap dismiss.
   struct Tracker: Equatable {
     private(set) var lastSide: Side?
     private(set) var lastTime: TimeInterval?
     private(set) var isSeeking = false
 
     /// `side` is nil for a tap in the centre. `seekEnabled` is false on live TV and on
-    /// content that cannot seek; every tap is then a plain chrome toggle.
-    mutating func register(side: Side?, at time: TimeInterval, seekEnabled: Bool) -> TapAction {
+    /// content that cannot seek. When `closeOnDoubleTap` is true, a double tap on a
+    /// non-seek target (anywhere on live TV, or the centre zone on seekable VOD) returns
+    /// `.dismiss` instead of toggling the chrome.
+    mutating func register(
+      side: Side?,
+      at time: TimeInterval,
+      seekEnabled: Bool,
+      closeOnDoubleTap: Bool = false
+    ) -> TapAction {
       if seekEnabled, let side, side == lastSide, let lastTime {
         let gap = time - lastTime
         let limit = isSeeking
@@ -191,6 +201,21 @@ struct PlayerDoubleTapSeekPolicy {
           isSeeking = true
           self.lastTime = time
           return .seek(side, undoChromeToggle: undo)
+        }
+      }
+      if closeOnDoubleTap, let lastTime {
+        let gap = time - lastTime
+        let isDismissPair: Bool
+        if seekEnabled {
+          // On seekable VOD, only two taps in the centre zone dismiss; outer zones keep seeking.
+          isDismissPair = (side == nil && lastSide == nil && !isSeeking)
+        } else {
+          // On Live TV / non-seekable content, any double tap on the video surface dismisses.
+          isDismissPair = true
+        }
+        if isDismissPair, gap >= 0, gap <= PlayerDoubleTapSeekPolicy.maximumInterval {
+          reset()
+          return .dismiss(undoChromeToggle: true)
         }
       }
       lastSide = side
@@ -204,5 +229,58 @@ struct PlayerDoubleTapSeekPolicy {
       lastTime = nil
       isSeeking = false
     }
+  }
+}
+
+/// Horizontal swipe gesture policy for switching live TV channels directly on the
+/// fullscreen video surface: swipe left for next channel, swipe right for previous.
+nonisolated enum LiveChannelSwipePolicy {
+  enum Direction: Equatable {
+    case previous
+    case next
+  }
+
+  static let activationDistance: CGFloat = 34
+  static let horizontalDominanceRatio: CGFloat = 1.35
+  static let commitDistance: CGFloat = 64
+  static let flickMinimumDistance: CGFloat = 34
+  static let flickPredictedDistance: CGFloat = 115
+
+  static func shouldActivate(translation: CGSize) -> Bool {
+    let absX = abs(translation.width)
+    let absY = abs(translation.height)
+    return absX >= activationDistance && absX >= absY * horizontalDominanceRatio
+  }
+
+  static func direction(for translationWidth: CGFloat) -> Direction? {
+    if translationWidth < 0 { return .next }
+    if translationWidth > 0 { return .previous }
+    return nil
+  }
+
+  static func visualProgress(translationWidth: CGFloat) -> CGFloat {
+    let span = max(commitDistance - activationDistance, 1)
+    let travel = abs(translationWidth) - activationDistance
+    return min(max(travel / span, 0), 1)
+  }
+
+  static func resolvedDirection(
+    translation: CGSize,
+    predictedEndTranslation: CGSize
+  ) -> Direction? {
+    guard let dir = direction(for: translation.width) else { return nil }
+    let absX = abs(translation.width)
+    if absX >= commitDistance {
+      return dir
+    }
+    let sameSign =
+      (translation.width < 0 && predictedEndTranslation.width < 0)
+      || (translation.width > 0 && predictedEndTranslation.width > 0)
+    if sameSign,
+       absX >= flickMinimumDistance,
+       abs(predictedEndTranslation.width) >= flickPredictedDistance {
+      return dir
+    }
+    return nil
   }
 }

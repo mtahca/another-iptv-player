@@ -836,4 +836,105 @@ extension PlayerGestureTests {
             cancelled: cancelled
         )
     }
+
+    @Test func doubleTapClosesOnLiveAnywhereAndOnVodCentreOnly() {
+        // Live TV (seekEnabled == false): double tap anywhere closes player.
+        var live = PlayerDoubleTapSeekPolicy.Tracker()
+        #expect(live.register(side: .forward, at: 1.0, seekEnabled: false, closeOnDoubleTap: true) == .toggleChrome)
+        #expect(
+            live.register(side: .forward, at: 1.2, seekEnabled: false, closeOnDoubleTap: true)
+                == .dismiss(undoChromeToggle: true)
+        )
+
+        // Live TV: even if finger drifts slightly across zone boundary, it still closes.
+        var liveDrift = PlayerDoubleTapSeekPolicy.Tracker()
+        #expect(liveDrift.register(side: nil, at: 2.0, seekEnabled: false, closeOnDoubleTap: true) == .toggleChrome)
+        #expect(
+            liveDrift.register(side: .backward, at: 2.18, seekEnabled: false, closeOnDoubleTap: true)
+                == .dismiss(undoChromeToggle: true)
+        )
+
+        // VOD (seekEnabled == true): outer zones still seek, centre closes.
+        var vod = PlayerDoubleTapSeekPolicy.Tracker()
+        #expect(vod.register(side: .forward, at: 3.0, seekEnabled: true, closeOnDoubleTap: true) == .toggleChrome)
+        #expect(
+            vod.register(side: .forward, at: 3.15, seekEnabled: true, closeOnDoubleTap: true)
+                == .seek(.forward, undoChromeToggle: true)
+        )
+
+        var vodCentre = PlayerDoubleTapSeekPolicy.Tracker()
+        #expect(vodCentre.register(side: nil, at: 4.0, seekEnabled: true, closeOnDoubleTap: true) == .toggleChrome)
+        #expect(
+            vodCentre.register(side: nil, at: 4.2, seekEnabled: true, closeOnDoubleTap: true)
+                == .dismiss(undoChromeToggle: true)
+        )
+
+        // VOD: left tap followed quickly by right tap must neither seek nor dismiss.
+        var vodCross = PlayerDoubleTapSeekPolicy.Tracker()
+        #expect(vodCross.register(side: .backward, at: 5.0, seekEnabled: true, closeOnDoubleTap: true) == .toggleChrome)
+        #expect(vodCross.register(side: .forward, at: 5.15, seekEnabled: true, closeOnDoubleTap: true) == .toggleChrome)
+    }
+
+    @Test func liveChannelSwipeMapsLeftToNextAndRightToPrevious() {
+        #expect(!LiveChannelSwipePolicy.shouldActivate(translation: CGSize(width: -20, height: 0)))
+        #expect(!LiveChannelSwipePolicy.shouldActivate(translation: CGSize(width: -40, height: 40)))
+        #expect(LiveChannelSwipePolicy.shouldActivate(translation: CGSize(width: -42, height: 10)))
+        #expect(LiveChannelSwipePolicy.shouldActivate(translation: CGSize(width: 42, height: -8)))
+
+        #expect(
+            LiveChannelSwipePolicy.resolvedDirection(
+                translation: CGSize(width: -70, height: 5),
+                predictedEndTranslation: CGSize(width: -90, height: 5)
+            ) == .next
+        )
+        #expect(
+            LiveChannelSwipePolicy.resolvedDirection(
+                translation: CGSize(width: 70, height: -5),
+                predictedEndTranslation: CGSize(width: 90, height: -5)
+            ) == .previous
+        )
+        // Quick flick past flick threshold commits; short slow drag cancels.
+        #expect(
+            LiveChannelSwipePolicy.resolvedDirection(
+                translation: CGSize(width: -40, height: 0),
+                predictedEndTranslation: CGSize(width: -130, height: 0)
+            ) == .next
+        )
+        #expect(
+            LiveChannelSwipePolicy.resolvedDirection(
+                translation: CGSize(width: -40, height: 0),
+                predictedEndTranslation: CGSize(width: -50, height: 0)
+            ) == nil
+        )
+    }
+
+    @Test func brightnessFallbackDetectsIgnoredHardwareWritesAndDimsSmoothly() {
+        // Hardware brightness worked (after == target): no fallback.
+        #expect(
+            !ScreenBrightnessFallbackPolicy.hardwareWriteIgnored(
+                before: 0.7, after: 0.3, target: 0.3
+            )
+        )
+        // Hardware brightness stayed stuck at 0.7 despite write to 0.3: fallback engages.
+        #expect(
+            ScreenBrightnessFallbackPolicy.hardwareWriteIgnored(
+                before: 0.7, after: 0.7, target: 0.3
+            )
+        )
+        // Dimming opacity is 0 at/above baseline and reaches max dimming at 0.
+        #expect(
+            ScreenBrightnessFallbackPolicy.softwareDimmingOpacity(for: 0.7, hardwareBaseline: 0.7) == 0
+        )
+        #expect(
+            ScreenBrightnessFallbackPolicy.softwareDimmingOpacity(for: 1.0, hardwareBaseline: 0.7) == 0
+        )
+        #expect(
+            ScreenBrightnessFallbackPolicy.softwareDimmingOpacity(for: 0.0, hardwareBaseline: 0.7)
+                == ScreenBrightnessFallbackPolicy.maximumDimmingOpacity
+        )
+        let halfway = ScreenBrightnessFallbackPolicy.softwareDimmingOpacity(
+            for: 0.35, hardwareBaseline: 0.7
+        )
+        #expect(abs(halfway - ScreenBrightnessFallbackPolicy.maximumDimmingOpacity * 0.5) < 0.001)
+    }
 }

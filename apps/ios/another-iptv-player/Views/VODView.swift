@@ -58,7 +58,7 @@ struct VODView: View {
     /// Width of the shelf list. Seeded with the screen width so the first pass already
     /// has a usable value; the measured one replaces it where the two differ (iPad
     /// sidebar, split view).
-    @State private var shelfWidth: CGFloat = UIScreen.main.bounds.width
+    @State private var shelfWidth: CGFloat = ActiveWindowScreen.bounds.width
 
     private struct RecentKey: Equatable {
         let revision: Int

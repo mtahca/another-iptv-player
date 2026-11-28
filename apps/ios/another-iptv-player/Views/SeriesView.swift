@@ -126,7 +126,7 @@ struct SeriesView: View {
 
     @State private var pendingSeriesDetail: DBSeries?
     /// Width of the shelf list, for the featured carousel's card size.
-    @State private var listWidth: CGFloat = UIScreen.main.bounds.width
+    @State private var listWidth: CGFloat = ActiveWindowScreen.bounds.width
     /// Stored rows of the featured series, with the details loaded for those whose list
     /// entry had no wide artwork.
     @State private var heroRows: [Int: DBSeries] = [:]
@@ -773,7 +773,7 @@ struct SeriesCategoryShelfRow: View, Equatable {
         let head = ListImagePrefetch.headCount(
             itemWidth: posterMetrics.shelfPosterWidth,
             spacing: SeriesCategoryShelf.cardSpacing,
-            containerWidth: UIScreen.main.bounds.width
+            containerWidth: ActiveWindowScreen.bounds.width
         )
         let urls = items.prefix(head)
             .compactMap { $0.series.cover }

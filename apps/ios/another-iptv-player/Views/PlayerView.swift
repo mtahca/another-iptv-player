@@ -288,13 +288,17 @@ private struct PlayerViewImpl: View {
     @State private var autoAdvanceToken: UInt64 = 0
     @State private var autoAdvanceHandledForCurrentEnd = false
 
-    /// Tam ekran kapak: kenardan geri (pop) ve aşağı çekerek kapatma.
+    /// Tam ekran kapak: kenardan geri (pop), yatay kanal geçişi ve aşağı çekerek kapatma.
     private enum InteractiveDismissAxis {
         case edgeBack
+        case channelSwipe
         case pullDown
     }
 
     @State private var interactiveDismissAxis: InteractiveDismissAxis?
+    /// Observed only by `PlayerChannelSwipeIndicator` so horizontal drag frames do not
+    /// re-evaluate `PlayerView.body`.
+    @State private var channelSwipeHud = LiveChannelSwipeHudModel()
     /// Set through `.updating`, so SwiftUI resets it when a dismiss drag is cancelled
     /// (second finger, system interruption, rotation), where `onEnded` never runs.
     @GestureState private var isDismissDragInFlight = false
@@ -1753,11 +1757,13 @@ private struct PlayerViewImpl: View {
 
     private func resetInteractiveDismissTracking() {
         interactiveDismissAxis = nil
+        channelSwipeHud.clear()
         if morph.dismissOffset != .zero { morph.dismissOffset = .zero }
     }
 
     private func resetInteractiveDismissTrackingWithAnimation() {
         interactiveDismissAxis = nil
+        channelSwipeHud.clear()
         withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
             morph.dismissOffset = .zero
         }
@@ -1809,6 +1815,7 @@ private struct PlayerViewImpl: View {
             // Same guard as `onEnded`: a committed mini card never springs back.
             guard !isMiniCommitted else { return }
             interactiveDismissAxis = nil
+            channelSwipeHud.clear()
             if morph.progress != 0 {
                 settleMorph(.spring(response: 0.4, dampingFraction: 0.85)) {
                     morph.progress = 0
@@ -2180,6 +2187,22 @@ private struct PlayerViewImpl: View {
                         }
                     }
                     if interactiveDismissAxis == nil,
+                       isLiveStream,
+                       !isLiveChannelSidePanelVisible,
+                       (canGoToNextChannel || canGoToPreviousChannel),
+                       LiveChannelSwipePolicy.shouldActivate(translation: t),
+                       !interactiveDismissShouldSuppressPullDown(
+                        start: start,
+                        containerWidth: w,
+                        containerHeight: h,
+                        safeArea: safeArea
+                       ),
+                       !startedInTopSystemBand
+                    {
+                        interactiveDismissAxis = .channelSwipe
+                        morph.dismissOffsetDims = false
+                    }
+                    if interactiveDismissAxis == nil,
                        FullscreenPlayerPullDownPolicy.shouldActivate(translation: t),
                        !interactiveDismissShouldSuppressPullDown(
                         start: start,
@@ -2208,6 +2231,18 @@ private struct PlayerViewImpl: View {
                         morph.dismissOffset = CGSize(width: max(0, t.width), height: 0)
                     } else {
                         morph.dismissOffset = CGSize(width: min(0, t.width), height: 0)
+                    }
+                case .channelSwipe:
+                    if let dir = LiveChannelSwipePolicy.direction(for: t.width) {
+                        let available = (dir == .next && canGoToNextChannel)
+                            || (dir == .previous && canGoToPreviousChannel)
+                        channelSwipeHud.direction = dir
+                        channelSwipeHud.isAvailable = available
+                        channelSwipeHud.progress = LiveChannelSwipePolicy.visualProgress(
+                            translationWidth: t.width
+                        )
+                    } else {
+                        channelSwipeHud.clear()
                     }
                 case .pullDown:
                     // Drive the mini-player morph directly with the finger.
@@ -2316,6 +2351,26 @@ private struct PlayerViewImpl: View {
                             morph.dismissOffset = .zero
                         }
                     }
+                case .channelSwipe:
+                    let resolved = LiveChannelSwipePolicy.resolvedDirection(
+                        translation: t,
+                        predictedEndTranslation: value.predictedEndTranslation
+                    )
+                    channelSwipeHud.clear()
+                    if let resolved {
+                        switch resolved {
+                        case .next:
+                            if canGoToNextChannel {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                onNextChannel?()
+                            }
+                        case .previous:
+                            if canGoToPreviousChannel {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                onPreviousChannel?()
+                            }
+                        }
+                    }
                 case .pullDown:
                     // A flick can commit only after meaningful travel; tiny fast touch
                     // drift must never throw the player into the mini card.
@@ -2358,6 +2413,12 @@ private struct PlayerViewImpl: View {
                 MPVolumeViewHost(bridge: player.systemVolume)
                     .frame(width: 120, height: 48)
                     .opacity(0.001)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .zIndex(-10)
+
+                PlayerWindowScreenObserver(brightness: player.brightness)
+                    .frame(width: 1, height: 1)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
                     .zIndex(-10)
@@ -2437,6 +2498,9 @@ private struct PlayerViewImpl: View {
 
                     // Sibling of the zoom layer: centred on the screen, never scaled or panned.
                     openingArtworkLayer(containerSize: geo.size)
+
+                    // Software dimming fallback for displays where UIScreen.brightness writes are ignored.
+                    PlayerSoftwareDimmingLayer(brightness: player.brightness)
                 }
                 // Clip to the screen so the `.fill` crop never bleeds past the viewport into
                 // the chrome. Only Fill overflows, so the clip (an offscreen compositing pass
@@ -2475,6 +2539,7 @@ private struct PlayerViewImpl: View {
                     interactionEnabled: !isMorphEngaged,
                     isHideTapEnabled: !isScrubbing,
                     isDoubleTapSeekEnabled: canDoubleTapSeek,
+                    isDoubleTapCloseEnabled: !isMiniCommitted && !isLiveChannelSidePanelVisible,
                     // With the channel panel open a tap on the video closes the panel
                     // and does nothing else.
                     isSurfaceTapExclusive: isLiveChannelSidePanelVisible,
@@ -2496,6 +2561,7 @@ private struct PlayerViewImpl: View {
                     onVideoSurfaceTap: { onVideoSurfaceTap?() },
                     onVideoPinchCancelled: { handleVideoPinchGestureEnded(cancelled: true) },
                     onDoubleTapSeek: { side in handleDoubleTapSeek(side) },
+                    onDoubleTapClose: { handleDoubleTapClose() },
                     onSideTapRevealsChrome: { shieldChromeFromSecondTap() }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2548,6 +2614,11 @@ private struct PlayerViewImpl: View {
             airPlayUnavailableOverlay(outerSafeAreaInsets: outerSafeAreaInsets)
 
             doubleTapSeekIndicatorLayer(containerWidth: container.width)
+
+            if isLiveStream {
+                PlayerChannelSwipeIndicator(model: channelSwipeHud)
+                    .zIndex(34)
+            }
 
             if showControls {
                 // iOS native player gibi okunabilirlik için üst/alt koyu gradient.
@@ -2920,6 +2991,12 @@ private struct PlayerViewImpl: View {
             guard token == chromeTapShieldToken else { return }
             isChromeTapShielded = false
         }
+    }
+
+    private func handleDoubleTapClose() {
+        guard !isMiniCommitted, !isLiveChannelSidePanelVisible, !isClosing else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        performPlayerDismiss()
     }
 
     private func handleDoubleTapSeek(_ side: PlayerDoubleTapSeekPolicy.Side) {
@@ -5480,5 +5557,63 @@ private struct WatchHistoryTags: Equatable {
                 Log.error("WatchHistory", "Failed to save watch history: \(error)")
             }
         }
+    }
+}
+
+/// Live horizontal channel-swipe indicator model; observed only by
+/// `PlayerChannelSwipeIndicator` so drags never re-run `PlayerView.body`.
+private final class LiveChannelSwipeHudModel: ObservableObject {
+    @Published var direction: LiveChannelSwipePolicy.Direction? = nil
+    @Published var progress: CGFloat = 0
+    @Published var isAvailable: Bool = false
+
+    func clear() {
+        if direction != nil { direction = nil }
+        if progress != 0 { progress = 0 }
+        if isAvailable { isAvailable = false }
+    }
+}
+
+private struct PlayerChannelSwipeIndicator: View {
+    @ObservedObject var model: LiveChannelSwipeHudModel
+
+    var body: some View {
+        ZStack {
+            if let direction = model.direction {
+                let isNext = direction == .next
+                let label = isNext
+                    ? L("player.a11y.next_channel")
+                    : L("player.a11y.previous_channel")
+                HStack(spacing: 8) {
+                    if !isNext {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .bold))
+                    }
+                    Text(label)
+                        .font(.subheadline.weight(.semibold))
+                    if isNext {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 16, weight: .bold))
+                    }
+                }
+                .foregroundStyle(.white.opacity(model.isAvailable ? 1 : 0.45))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            Color.white.opacity(model.progress >= 1 && model.isAvailable ? 0.55 : 0.18),
+                            lineWidth: 1
+                        )
+                )
+                .scaleEffect(0.92 + 0.08 * model.progress)
+                .opacity(Double(0.45 + 0.55 * model.progress))
+                .animation(.easeOut(duration: 0.12), value: model.progress)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }

@@ -76,7 +76,7 @@ struct PosterMetrics: Equatable, Sendable {
 
 private struct PosterMetricsKey: EnvironmentKey {
     static var defaultValue: PosterMetrics {
-        PosterMetrics(windowSize: UIScreen.main.bounds.size)
+        PosterMetrics(windowSize: ActiveWindowScreen.bounds.size)
     }
 }
 

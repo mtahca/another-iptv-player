@@ -268,7 +268,7 @@ struct HeroBackdropImage: View {
     /// requesting another one. Capped in pixels: the long side of a large iPad would
     /// otherwise ask for more than any panel artwork holds.
     private static var decodeWidth: CGFloat {
-        let bounds = UIScreen.main.bounds
+        let bounds = ActiveWindowScreen.bounds
         let cap = (2048 / CachedImage.decodeScale(for: .high)).rounded(.down)
         return min(max(bounds.width, bounds.height), cap)
     }
