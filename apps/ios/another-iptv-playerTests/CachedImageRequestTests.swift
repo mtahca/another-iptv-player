@@ -268,9 +268,10 @@ struct PosterMetricsImageSizeTests {
             #expect((side * scale).rounded(.up) <= PosterMetrics.logoDecodePixelCap)
             #expect(side == min(metrics.liveGridIconSize, (256 / scale).rounded(.down)))
         }
-        // The phone grid tile is below the cap and decodes at its own size; the iPad tile
-        // would be 360 px at 2x and is held at the cap.
+        // Both phone and pad compact live grid tiles stay within the 256 px decode cap.
         #expect(phone.logoDecodeSide == phone.liveGridIconSize)
-        #expect(pad.logoDecodeSide < pad.liveGridIconSize)
+        #expect(pad.logoDecodeSide <= pad.liveGridIconSize)
+        #expect(pad.liveGridIconSize <= 112)
+        #expect(phone.liveGridIconSize >= 72)
     }
 }

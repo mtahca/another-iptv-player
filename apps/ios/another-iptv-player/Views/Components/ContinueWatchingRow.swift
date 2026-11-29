@@ -6,6 +6,7 @@ struct ContinueWatchingRow<Destination: View>: View {
     let playlist: Playlist
     let typeFilter: String?
     @Query<RecentWatchHistoryRequest> private var historyItems: [DBWatchHistory]
+    @ObservedObject private var excludedHistoryStore = ContinueWatchingExcludedCategoryStore.shared
     @ViewBuilder let destination: () -> Destination
     var onPlay: (DBWatchHistory) -> Void
 
@@ -22,48 +23,60 @@ struct ContinueWatchingRow<Destination: View>: View {
         // This shelf sits above every other one and draws nothing while it is empty.
         // With the rows in the first body it is part of the first layout; delivered a
         // frame later it would be inserted on top and push the whole page down.
+        let exclusions = ContinueWatchingExcludedCategoryStore.shared.exclusionSet(playlistId: playlist.id)
         _historyItems = Query(
-            RecentWatchHistoryRequest(playlistId: playlist.id, limit: 10, type: typeFilter, immediate: true),
+            RecentWatchHistoryRequest(
+                playlistId: playlist.id,
+                limit: 10,
+                type: typeFilter,
+                immediate: true,
+                excludedCategories: exclusions
+            ),
             in: \.appDatabase
         )
     }
 
     var body: some View {
-        if !historyItems.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                ShelfHeader(L("continue_watching.title")) {
-                    destination()
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: BrowseMetrics.posterShelfSpacing) {
-                        ForEach(historyItems) { item in
-                            Button {
-                                onPlay(item)
-                            } label: {
-                                if item.type == "live" {
-                                    HistoryCard(item: item, width: 160, height: 90, loadProfile: .shelf)
-                                } else {
-                                    HistoryCard(item: item, width: 208, height: 117, loadProfile: .shelf, showsPlayGlyph: true)
-                                }
-                            }
-                            .buttonStyle(.cardPress)
-                            .accessibilityIdentifier(HistoryCard.accessibilityIdentifier(for: item, in: playlist))
-                            .historyItemContextMenu(item, onPlay: onPlay)
-                        }
+        Group {
+            if !historyItems.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ShelfHeader(L("continue_watching.title")) {
+                        destination()
                     }
-                    .scrollTargetLayout()
-                    .padding(.bottom, 8)
-                    // The remaining cards slide together when one is removed (and
-                    // reorder when another title becomes the most recent one).
-                    .animation(.default, value: historyItems.map(\.id))
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: BrowseMetrics.posterShelfSpacing) {
+                            ForEach(historyItems) { item in
+                                Button {
+                                    onPlay(item)
+                                } label: {
+                                    if item.type == "live" {
+                                        HistoryCard(item: item, width: 160, height: 90, loadProfile: .shelf)
+                                    } else {
+                                        HistoryCard(item: item, width: 208, height: 117, loadProfile: .shelf, showsPlayGlyph: true)
+                                    }
+                                }
+                                .buttonStyle(.cardPress)
+                                .accessibilityIdentifier(HistoryCard.accessibilityIdentifier(for: item, in: playlist))
+                                .historyItemContextMenu(item, onPlay: onPlay)
+                            }
+                        }
+                        .scrollTargetLayout()
+                        .padding(.bottom, 8)
+                        // The remaining cards slide together when one is removed (and
+                        // reorder when another title becomes the most recent one).
+                        .animation(.default, value: historyItems.map(\.id))
+                    }
+                    // Lets the context-menu lift and its shadow reach past the shelf's edges.
+                    .scrollClipDisabled()
+                    .contentMargins(.horizontal, BrowseMetrics.pageMargin, for: .scrollContent)
+                    .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
                 }
-                // Lets the context-menu lift and its shadow reach past the shelf's edges.
-                .scrollClipDisabled()
-                .contentMargins(.horizontal, BrowseMetrics.pageMargin, for: .scrollContent)
-                .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
+                .padding(.vertical, 12)
             }
-            .padding(.vertical, 12)
+        }
+        .onChange(of: excludedHistoryStore.version) { _, _ in
+            $historyItems.excludedCategories.wrappedValue = excludedHistoryStore.exclusionSet(playlistId: playlist.id)
         }
     }
 }

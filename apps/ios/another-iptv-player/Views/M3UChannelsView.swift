@@ -586,6 +586,11 @@ struct M3UGroupShelfRow: View, Equatable {
                     type: M3UChannelsView.hiddenCategoryType,
                     playlistId: playlist.id
                 )
+                ToggleContinueWatchingCategoryMenuButton(
+                    categoryId: group,
+                    type: M3UChannelsView.hiddenCategoryType,
+                    playlistId: playlist.id
+                )
             }
 
             if items.isEmpty {
@@ -958,10 +963,10 @@ struct M3UGroupGridContent: View, Equatable {
                 let side = posterMetrics.liveGridIconSize
                 let lookAhead = M3ULogoLookAhead(stride: Self.lookAheadStride, side: side, loadProfile: .grid)
                 let columns = [
-                    GridItem(.adaptive(minimum: side), spacing: posterMetrics.gridSpacing, alignment: .top)
+                    GridItem(.adaptive(minimum: side), spacing: posterMetrics.liveGridSpacing, alignment: .top)
                 ]
                 ScrollView {
-                    LazyVGrid(columns: columns, spacing: posterMetrics.gridRowSpacing) {
+                    LazyVGrid(columns: columns, spacing: posterMetrics.liveGridRowSpacing) {
                         ForEach(Indexed(items.prefix(visibleCount)), id: \.element.id) { index, channel in
                             M3UChannelCard(
                                 channel: channel,

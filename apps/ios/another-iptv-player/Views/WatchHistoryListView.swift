@@ -15,6 +15,7 @@ struct WatchHistoryListView: View {
 
     /// `nil` until the database has answered; see `LoadedRequest`.
     @Query<LoadedRequest<RecentWatchHistoryRequest>> private var loadedItems: [DBWatchHistory]?
+    @ObservedObject private var excludedHistoryStore = ContinueWatchingExcludedCategoryStore.shared
     @State private var searchText = ""
     @State private var debouncedQuery = ""
     @State private var debounceTask: Task<Void, Never>?
@@ -25,8 +26,16 @@ struct WatchHistoryListView: View {
         self.playlist = playlist
         self.typeFilter = typeFilter
         self.onPlay = onPlay
+        let exclusions = ContinueWatchingExcludedCategoryStore.shared.exclusionSet(playlistId: playlist.id)
         _loadedItems = Query(
-            LoadedRequest(RecentWatchHistoryRequest(playlistId: playlist.id, limit: 500, type: typeFilter)),
+            LoadedRequest(
+                RecentWatchHistoryRequest(
+                    playlistId: playlist.id,
+                    limit: 500,
+                    type: typeFilter,
+                    excludedCategories: exclusions
+                )
+            ),
             in: \.appDatabase
         )
     }
@@ -106,6 +115,11 @@ struct WatchHistoryListView: View {
             }
         }
         .onDisappear { debounceTask?.cancel(); debounceTask = nil }
+        .onChange(of: excludedHistoryStore.version) { _, _ in
+            $loadedItems.base.excludedCategories.wrappedValue = excludedHistoryStore.exclusionSet(
+                playlistId: playlist.id
+            )
+        }
         .toolbar {
             if !items.isEmpty {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -179,7 +193,7 @@ struct WatchHistoryListView: View {
 struct LoadedRequest<Base: Queryable>: Queryable {
     static var defaultValue: Base.Value? { nil }
 
-    let base: Base
+    var base: Base
 
     init(_ base: Base) {
         self.base = base

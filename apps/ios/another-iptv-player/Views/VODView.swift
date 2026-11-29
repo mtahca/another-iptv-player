@@ -783,6 +783,7 @@ struct VODCategoryShelfRow: View, Equatable {
             .accessibilityIdentifier("home.shelf.header.\(category.id)")
             .contextMenu {
                 HideCategoryMenuButton(categoryId: category.id, type: "vod", playlistId: playlist.id)
+                ToggleContinueWatchingCategoryMenuButton(categoryId: category.id, type: "vod", playlistId: playlist.id)
             }
 
             if items.isEmpty {

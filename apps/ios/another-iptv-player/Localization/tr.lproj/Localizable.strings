@@ -659,3 +659,9 @@
 "update.action" = "Güncelle";
 "update.later" = "Daha Sonra";
 "playlist.import.changed" = "Kaynak değiştirildi veya silindi. Güncel bilgileri görmek için kaynak ayarlarını yeniden açın.";
+"settings.continue_watching_exclusions.title" = "İzlemeye Devam Et Hariç Tutulanlar";
+"settings.continue_watching_exclusions.desc" = "Seçilen kategorilerdeki kanallar, filmler veya diziler 'İzlemeye Devam Et' bölümüne hiç eklenmez ve burada gösterilmez.";
+"settings.continue_watching_exclusions.excluded_section" = "Hariç Tutulan Kategoriler";
+"settings.continue_watching_exclusions.all_section" = "Diğer Kategoriler";
+"kit.menu.exclude_from_continue_watching" = "İzlemeye Devam Et'ten Hariç Tut";
+"kit.menu.include_in_continue_watching" = "İzlemeye Devam Et'e Dahil Et";

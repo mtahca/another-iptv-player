@@ -25,7 +25,12 @@ struct PosterMetrics: Equatable, Sendable {
 
     var liveShelfIcon: CGFloat { scaled(112) }
     var liveShelfLabelWidth: CGFloat { scaled(116) }
-    var liveGridIconSize: CGFloat { scaled(180) }
+    /// Compact channel logo tile size in Live TV category / favorites grids so more
+    /// channels stay visible at once on phones, iPhone Duo, and iPads.
+    var liveGridIconSize: CGFloat { max(scaled(104), 76) }
+
+    var liveGridSpacing: CGFloat { max(scaled(12), 10) }
+    var liveGridRowSpacing: CGFloat { max(scaled(14), 12) }
 
 
     var searchLiveRowIcon: CGFloat { scaled(50) }

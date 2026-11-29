@@ -360,6 +360,7 @@ struct ContentView: View {
                     try Playlist.deleteAll(db, ids: [id])
                 }
                 HiddenCategoryStore.shared.removeAll(playlistId: id)
+                ContinueWatchingExcludedCategoryStore.shared.removeAll(playlistId: id)
                 DownloadManager.shared.cleanupPlaylist(playlistId: id)
                 ImportedSubtitleStore.removeAll(playlistId: id)
                 // The per-content subtitle offsets are keyed by the same content

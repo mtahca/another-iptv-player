@@ -34,6 +34,7 @@ struct M3UPlaylistSettingsView: View {
     /// Counts the saves, so only the latest one hands the switch back to the row.
     @State private var adultFilterGeneration = 0
     @State private var showClearHistoryDialog = false
+    @ObservedObject private var excludedHistoryStore = ContinueWatchingExcludedCategoryStore.shared
 
     @AppStorage("player.pipEnabled") private var pipEnabled = true
     @AppStorage("player.continuePlayingInBackground") private var continuePlayingInBackground = true
@@ -191,6 +192,22 @@ struct M3UPlaylistSettingsView: View {
                         Text(L("settings.filter_adult.m3u_desc"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                }
+
+                NavigationLink {
+                    ContinueWatchingExclusionsView(playlist: current)
+                } label: {
+                    let excludedCount = excludedHistoryStore.totalExcludedCount(
+                        playlistId: current.id,
+                        types: ["m3u"]
+                    )
+                    LabeledContent(L("settings.continue_watching_exclusions.title")) {
+                        if excludedCount > 0 {
+                            Text("\(excludedCount)")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 

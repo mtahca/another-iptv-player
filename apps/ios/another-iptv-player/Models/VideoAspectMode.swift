@@ -284,3 +284,28 @@ nonisolated enum LiveChannelSwipePolicy {
     return nil
   }
 }
+
+/// Upward swipe gesture policy on fullscreen live TV to summon the bottom channel list panel.
+nonisolated enum LiveChannelListSwipeUpPolicy {
+  static let activationDistance: CGFloat = 34
+  static let verticalDominanceRatio: CGFloat = 1.35
+  static let commitDistance: CGFloat = 56
+  static let flickMinimumDistance: CGFloat = 32
+  static let flickPredictedDistance: CGFloat = 105
+
+  static func shouldActivate(translation: CGSize) -> Bool {
+    guard translation.height <= -activationDistance else { return false }
+    return abs(translation.height) >= abs(translation.width) * verticalDominanceRatio
+  }
+
+  static func shouldCommit(
+    translation: CGSize,
+    predictedEndTranslation: CGSize
+  ) -> Bool {
+    if translation.height <= -commitDistance {
+      return true
+    }
+    return translation.height <= -flickMinimumDistance
+      && predictedEndTranslation.height <= -flickPredictedDistance
+  }
+}

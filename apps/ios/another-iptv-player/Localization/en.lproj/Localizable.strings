@@ -659,3 +659,9 @@
 "update.action" = "Update";
 "update.later" = "Later";
 "playlist.import.changed" = "This source was changed or removed. Reopen its settings to use the latest version.";
+"settings.continue_watching_exclusions.title" = "Exclude from Continue Watching";
+"settings.continue_watching_exclusions.desc" = "Channels, movies, or series in selected categories are never added to or shown in Continue Watching.";
+"settings.continue_watching_exclusions.excluded_section" = "Excluded Categories";
+"settings.continue_watching_exclusions.all_section" = "Other Categories";
+"kit.menu.exclude_from_continue_watching" = "Exclude from Continue Watching";
+"kit.menu.include_in_continue_watching" = "Include in Continue Watching";

@@ -79,6 +79,35 @@ struct HideCategoryMenuButton: View {
     }
 }
 
+/// Toggles whether a category is excluded from "Continue Watching" / watch history.
+struct ToggleContinueWatchingCategoryMenuButton: View {
+    private let categoryId: String
+    private let type: String
+    private let playlistId: UUID
+
+    @ObservedObject private var store = ContinueWatchingExcludedCategoryStore.shared
+
+    init(categoryId: String, type: String, playlistId: UUID) {
+        self.categoryId = categoryId
+        self.type = type
+        self.playlistId = playlistId
+    }
+
+    var body: some View {
+        let excluded = store.isExcluded(playlistId: playlistId, type: type, categoryId: categoryId)
+        Button {
+            store.setExcluded(!excluded, playlistId: playlistId, type: type, categoryId: categoryId)
+        } label: {
+            Label(
+                excluded
+                    ? L("kit.menu.include_in_continue_watching")
+                    : L("kit.menu.exclude_from_continue_watching"),
+                systemImage: excluded ? "clock.arrow.circlepath" : "clock.badge.xmark"
+            )
+        }
+    }
+}
+
 /// "Remove from History" for a Continue Watching or history card: deletes that one
 /// row, and with it the resume position of the item.
 ///

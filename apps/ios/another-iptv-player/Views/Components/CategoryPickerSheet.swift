@@ -20,6 +20,7 @@ struct CategoryPickerSheet: View {
 
     @ObservedObject private var locale = LocalizationManager.shared
     @ObservedObject private var hiddenStore = HiddenCategoryStore.shared
+    @ObservedObject private var excludedHistoryStore = ContinueWatchingExcludedCategoryStore.shared
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
@@ -138,6 +139,13 @@ struct CategoryPickerSheet: View {
                         .font(.footnote)
                         .foregroundColor(.secondary)
                         .accessibilityHidden(true)
+                } else if let pid = playlistId, let t = type,
+                          excludedHistoryStore.isExcluded(playlistId: pid, type: t, categoryId: entry.id) {
+                    Spacer()
+                    Image(systemName: "clock.badge.xmark")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .accessibilityLabel(L("settings.continue_watching_exclusions.excluded_section"))
                 }
             }
         }
@@ -156,6 +164,13 @@ struct CategoryPickerSheet: View {
         .contextMenu {
             if hidingEnabled {
                 visibilityButton(entry, isHidden: isHidden)
+                if let pid = playlistId, let t = type {
+                    ToggleContinueWatchingCategoryMenuButton(
+                        categoryId: entry.id,
+                        type: t,
+                        playlistId: pid
+                    )
+                }
             }
         }
     }

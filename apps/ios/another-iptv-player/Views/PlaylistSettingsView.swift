@@ -44,6 +44,7 @@ struct PlaylistSettingsView: View {
     /// The confirmed position while its save is on the way to the database.
     @State private var adultFilterSaving: Bool?
     @State private var showClearHistoryDialog = false
+    @ObservedObject private var excludedHistoryStore = ContinueWatchingExcludedCategoryStore.shared
 
     @AppStorage("player.pipEnabled") private var pipEnabled = true
     @AppStorage("player.continuePlayingInBackground") private var continuePlayingInBackground = true
@@ -308,6 +309,22 @@ struct PlaylistSettingsView: View {
                         .accessibilityElement(children: .combine)
                     } else if let syncError {
                         syncErrorRow(syncError)
+                    }
+                }
+
+                NavigationLink {
+                    ContinueWatchingExclusionsView(playlist: current)
+                } label: {
+                    let excludedCount = excludedHistoryStore.totalExcludedCount(
+                        playlistId: current.id,
+                        types: ["live", "vod", "series"]
+                    )
+                    LabeledContent(L("settings.continue_watching_exclusions.title")) {
+                        if excludedCount > 0 {
+                            Text("\(excludedCount)")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 

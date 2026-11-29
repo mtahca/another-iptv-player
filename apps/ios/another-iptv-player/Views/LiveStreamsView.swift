@@ -537,6 +537,7 @@ struct LiveCategoryShelfRow: View, Equatable {
             .accessibilityIdentifier("home.shelf.header.\(category.id)")
             .contextMenu {
                 HideCategoryMenuButton(categoryId: category.id, type: "live", playlistId: playlist.id)
+                ToggleContinueWatchingCategoryMenuButton(categoryId: category.id, type: "live", playlistId: playlist.id)
             }
 
             if items.isEmpty {
@@ -634,7 +635,7 @@ struct LiveStreamCard: View {
         Button(action: {
             onStreamSelected?(stream, nil)
         }) {
-            VStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .center, spacing: iconSize <= 112 ? 6 : 10) {
                 CachedImage(
                     url: stream.streamIcon.flatMap { URL(string: $0) },
                     width: iconSize,
@@ -1052,13 +1053,13 @@ struct LiveCategoryContent: View, Equatable {
         let columns = [
             GridItem(
                 .adaptive(minimum: posterMetrics.liveGridIconSize),
-                spacing: posterMetrics.gridSpacing,
+                spacing: posterMetrics.liveGridSpacing,
                 alignment: .top
             )
         ]
         let total = shown.count
         return ScrollView {
-            LazyVGrid(columns: columns, spacing: posterMetrics.gridRowSpacing) {
+            LazyVGrid(columns: columns, spacing: posterMetrics.liveGridRowSpacing) {
                 ForEach(Indexed(shown.prefix(visibleCount)), id: \.element.stream.streamId) { index, item in
                     LiveStreamCard(
                         playlistId: playlist.id,

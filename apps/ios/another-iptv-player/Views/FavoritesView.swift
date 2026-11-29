@@ -35,7 +35,8 @@ struct FavoritesView: View {
 
     private var gridColumns: [GridItem] {
         let minimum = selectedType == "live" ? posterMetrics.liveGridIconSize : posterMetrics.categoryGridPosterWidth
-        return [GridItem(.adaptive(minimum: minimum), spacing: posterMetrics.gridSpacing, alignment: .top)]
+        let spacing = selectedType == "live" ? posterMetrics.liveGridSpacing : posterMetrics.gridSpacing
+        return [GridItem(.adaptive(minimum: minimum), spacing: spacing, alignment: .top)]
     }
 
     var body: some View {
@@ -108,7 +109,7 @@ struct FavoritesView: View {
             emptyState(icon: "tv", title: L("favorites.empty.live"), hasFavorites: !favoriteLive.isEmpty)
         } else {
             ScrollView {
-                LazyVGrid(columns: gridColumns, spacing: posterMetrics.gridRowSpacing) {
+                LazyVGrid(columns: gridColumns, spacing: posterMetrics.liveGridRowSpacing) {
                     ForEach(shown) { item in
                         LiveStreamCard(playlistId: playlist.id, stream: item.stream,
                                        width: posterMetrics.liveGridIconSize,

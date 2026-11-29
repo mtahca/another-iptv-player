@@ -713,6 +713,7 @@ struct SeriesCategoryShelfRow: View, Equatable {
             .accessibilityIdentifier("home.shelf.header.\(category.id)")
             .contextMenu {
                 HideCategoryMenuButton(categoryId: category.id, type: "series", playlistId: playlist.id)
+                ToggleContinueWatchingCategoryMenuButton(categoryId: category.id, type: "series", playlistId: playlist.id)
             }
 
             if items.isEmpty {

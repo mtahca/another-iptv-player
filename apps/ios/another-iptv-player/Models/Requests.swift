@@ -429,6 +429,8 @@ struct RecentWatchHistoryRequest: Queryable, Equatable {
     var type: String? = nil
     /// First value delivered synchronously on subscription; see `publisher(in:immediate:)`.
     var immediate: Bool = false
+    /// Categories excluded from "Continue Watching" / watch history display.
+    var excludedCategories: ContinueWatchingExcludedCategoryStore.ExclusionSet = .empty
     
     func publisher(in appDatabase: AppDatabase) -> AnyPublisher<[DBWatchHistory], Never> {
         ValueObservation
@@ -438,11 +440,27 @@ struct RecentWatchHistoryRequest: Queryable, Equatable {
                 if let type = type {
                     request = request.filter(Column("type") == type)
                 }
-                
-                return try request
+
+                if excludedCategories.isEmpty {
+                    return try request
+                        .order(Column("lastWatchedAt").desc)
+                        .limit(limit)
+                        .fetchAll(db)
+                }
+
+                // Fetch enough candidates so excluded rows do not starve the requested limit.
+                let candidateLimit = max(limit * 5, 500)
+                let candidates = try request
                     .order(Column("lastWatchedAt").desc)
-                    .limit(limit)
+                    .limit(candidateLimit)
                     .fetchAll(db)
+                let filtered = try ContinueWatchingExclusionResolver.filter(
+                    candidates,
+                    playlistId: playlistId,
+                    exclusions: excludedCategories,
+                    db: db
+                )
+                return Array(filtered.prefix(limit))
             }
             .publisher(in: appDatabase, immediate: immediate)
             // A type-filtered list (the Movies or Series shelf) does not change while

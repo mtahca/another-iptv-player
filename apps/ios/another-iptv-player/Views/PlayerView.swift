@@ -288,10 +288,11 @@ private struct PlayerViewImpl: View {
     @State private var autoAdvanceToken: UInt64 = 0
     @State private var autoAdvanceHandledForCurrentEnd = false
 
-    /// Tam ekran kapak: kenardan geri (pop), yatay kanal geçişi ve aşağı çekerek kapatma.
+    /// Tam ekran kapak: kenardan geri (pop), yatay kanal geçişi, yukarı kanal listesi ve aşağı çekerek kapatma.
     private enum InteractiveDismissAxis {
         case edgeBack
         case channelSwipe
+        case channelListSwipeUp
         case pullDown
     }
 
@@ -2203,6 +2204,20 @@ private struct PlayerViewImpl: View {
                         morph.dismissOffsetDims = false
                     }
                     if interactiveDismissAxis == nil,
+                       showLiveChannelListButton,
+                       !isLiveChannelSidePanelVisible,
+                       LiveChannelListSwipeUpPolicy.shouldActivate(translation: t),
+                       !dismissStartIsOnEdgeSlider(
+                        start: start,
+                        containerSize: containerSize,
+                        safeArea: safeArea
+                       ),
+                       !startedInTopSystemBand
+                    {
+                        interactiveDismissAxis = .channelListSwipeUp
+                        morph.dismissOffsetDims = false
+                    }
+                    if interactiveDismissAxis == nil,
                        FullscreenPlayerPullDownPolicy.shouldActivate(translation: t),
                        !interactiveDismissShouldSuppressPullDown(
                         start: start,
@@ -2244,6 +2259,8 @@ private struct PlayerViewImpl: View {
                     } else {
                         channelSwipeHud.clear()
                     }
+                case .channelListSwipeUp:
+                    break
                 case .pullDown:
                     // Drive the mini-player morph directly with the finger.
                     let dist = pullDownDragDistance(container: containerSize)
@@ -2370,6 +2387,17 @@ private struct PlayerViewImpl: View {
                                 onPreviousChannel?()
                             }
                         }
+                    }
+                case .channelListSwipeUp:
+                    if showLiveChannelListButton,
+                       !isLiveChannelSidePanelVisible,
+                       LiveChannelListSwipeUpPolicy.shouldCommit(
+                        translation: t,
+                        predictedEndTranslation: value.predictedEndTranslation
+                       ) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onToggleLiveChannelSidePanel?()
+                        if showControls { resetTimer() }
                     }
                 case .pullDown:
                     // A flick can commit only after meaningful travel; tiny fast touch
@@ -5548,9 +5576,28 @@ private struct WatchHistoryTags: Equatable {
             containerExtension: self.containerExtension
         )
 
+        let exclusions = ContinueWatchingExcludedCategoryStore.shared.exclusionSet(
+            playlistId: self.playlistId
+        )
+        let pid = self.playlistId
+        let itemType = self.type
+        let itemStreamId = self.streamId
+        let itemSeriesId = self.seriesId
+
         Task {
             do {
                 try await AppDatabase.shared.write { db in
+                    if !exclusions.isEmpty,
+                       try ContinueWatchingExclusionResolver.isExcluded(
+                        playlistId: pid,
+                        type: itemType,
+                        streamId: itemStreamId,
+                        seriesId: itemSeriesId,
+                        exclusions: exclusions,
+                        db: db
+                       ) {
+                        return
+                    }
                     try history.save(db)
                 }
             } catch {

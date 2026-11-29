@@ -937,4 +937,30 @@ extension PlayerGestureTests {
         )
         #expect(abs(halfway - ScreenBrightnessFallbackPolicy.maximumDimmingOpacity * 0.5) < 0.001)
     }
+
+    @Test func liveChannelListSwipeUpActivatesAndCommitsOnIntentionalUpwardSwipe() {
+        #expect(!LiveChannelListSwipeUpPolicy.shouldActivate(translation: CGSize(width: 0, height: 60)))
+        #expect(!LiveChannelListSwipeUpPolicy.shouldActivate(translation: CGSize(width: 0, height: -20)))
+        #expect(!LiveChannelListSwipeUpPolicy.shouldActivate(translation: CGSize(width: 40, height: -40)))
+        #expect(LiveChannelListSwipeUpPolicy.shouldActivate(translation: CGSize(width: 10, height: -42)))
+
+        #expect(
+            LiveChannelListSwipeUpPolicy.shouldCommit(
+                translation: CGSize(width: 5, height: -60),
+                predictedEndTranslation: CGSize(width: 5, height: -80)
+            )
+        )
+        #expect(
+            LiveChannelListSwipeUpPolicy.shouldCommit(
+                translation: CGSize(width: 0, height: -36),
+                predictedEndTranslation: CGSize(width: 0, height: -120)
+            )
+        )
+        #expect(
+            !LiveChannelListSwipeUpPolicy.shouldCommit(
+                translation: CGSize(width: 0, height: -36),
+                predictedEndTranslation: CGSize(width: 0, height: -48)
+            )
+        )
+    }
 }
