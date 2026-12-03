@@ -371,30 +371,35 @@ struct EPGChannelMappingSheet: View {
     @ObservedObject private var mappingStore = TVEPGMappingStore.shared
 
     @State private var searchQuery: String = ""
-    @FocusState private var focusedCandidateId: Int?
+    @FocusState private var focusedCandidateId: String?
 
-    private var currentMappedSource: DBLiveStream? {
+    private var currentMappedTarget: TVEPGManualTarget? {
         _ = mappingStore.version
-        return epgService.manualSourceStream(for: target.streamId)
+        return epgService.manualMappingTarget(for: target.streamId)
     }
 
-    private var suggested: [DBLiveStream] {
-        epgService.suggestedCandidates(for: target.channelName, limit: 10)
+    private var currentMappedName: String? {
+        _ = mappingStore.version
+        return epgService.manualMappingDisplayName(for: target.streamId)
     }
 
-    private var filteredAll: [DBLiveStream] {
+    private var suggested: [TVEPGMatchCandidate] {
+        epgService.suggestedMatchCandidates(for: target.channelName, limit: 12)
+    }
+
+    private var filteredAll: [TVEPGMatchCandidate] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let all = epgService.epgCandidateStreams
+        let all = epgService.allMatchCandidates
         if q.isEmpty {
-            return Array(all.prefix(80))
+            return Array(all.prefix(100))
         }
         let lowered = q.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
-        let matches = all.filter { stream in
-            let n = stream.name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
-            let e = (stream.epgChannelId ?? "").lowercased()
+        let matches = all.filter { cand in
+            let n = cand.displayName.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+            let e = cand.epgId.lowercased()
             return n.contains(lowered) || e.contains(lowered)
         }
-        return Array(matches.prefix(80))
+        return Array(matches.prefix(100))
     }
 
     var body: some View {
@@ -426,13 +431,13 @@ struct EPGChannelMappingSheet: View {
 
                     Spacer()
 
-                    if let mapped = currentMappedSource {
+                    if let mappedName = currentMappedName {
                         Button {
                             epgService.clearManualMapping(streamId: target.streamId)
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "xmark.circle.fill")
-                                Text("\(L("tv.epg.clear_match")) (\(mapped.name))")
+                                Text("\(L("tv.epg.clear_match")) (\(mappedName))")
                                     .lineLimit(1)
                             }
                             .font(.callout.weight(.semibold))
@@ -488,7 +493,7 @@ struct EPGChannelMappingSheet: View {
         .onExitCommand { onClose() }
     }
 
-    private func candidateSection(title: String, items: [DBLiveStream]) -> some View {
+    private func candidateSection(title: String, items: [TVEPGMatchCandidate]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title)
                 .font(.headline.weight(.semibold))
@@ -496,31 +501,54 @@ struct EPGChannelMappingSheet: View {
 
             LazyVStack(spacing: 8) {
                 ForEach(items) { cand in
-                    let isFocused = focusedCandidateId == cand.streamId
-                    let isSelected = currentMappedSource?.streamId == cand.streamId
-                    let previewEPG = epgService.snapshot(for: cand.streamId)
+                    let isFocused = focusedCandidateId == cand.id
+                    let isSelected = currentMappedTarget == cand.target
+                    let previewEPG = epgService.previewSnapshot(for: cand)
+                    let programCount: Int? = {
+                        if let cnt = cand.xmltvProgramCount { return cnt }
+                        if let snap = previewEPG {
+                            return (snap.current != nil ? 1 : 0) + snap.upcoming.count
+                        }
+                        return nil
+                    }()
 
                     Button {
-                        epgService.applyManualMapping(streamId: target.streamId, sourceStreamId: cand.streamId)
+                        epgService.applyManualMapping(streamId: target.streamId, target: cand.target)
                         onClose()
                     } label: {
                         HStack(spacing: 14) {
                             ChannelLogoBadge(
-                                url: cand.streamIcon.flatMap(URL.init(string:)),
+                                url: cand.logoURL,
                                 width: 46,
                                 height: 32,
                                 cornerRadius: 7
                             )
 
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 10) {
-                                    Text(cand.name)
+                                    Text(cand.displayName)
                                         .font(.system(size: 20, weight: .semibold))
                                         .foregroundStyle(isFocused ? .black : .white)
                                         .lineLimit(1)
 
-                                    if let epgId = cand.epgChannelId, !epgId.isEmpty {
-                                        Text(epgId)
+                                    Text(cand.source == .xmltv ? "XMLTV" : "Xtream")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(
+                                            isFocused
+                                                ? .black
+                                                : (cand.source == .xmltv ? Color.green : Color.cyan)
+                                        )
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            (isFocused
+                                                ? Color.black.opacity(0.12)
+                                                : (cand.source == .xmltv ? Color.green.opacity(0.18) : Color.cyan.opacity(0.16))),
+                                            in: Capsule()
+                                        )
+
+                                    if !cand.epgId.isEmpty {
+                                        Text(cand.epgId)
                                             .font(.system(size: 14, weight: .medium).monospaced())
                                             .foregroundStyle(isFocused ? .black.opacity(0.6) : .white.opacity(0.5))
                                             .padding(.horizontal, 8)
@@ -536,12 +564,31 @@ struct EPGChannelMappingSheet: View {
                                 if let current = previewEPG?.current {
                                     Text("\(current.title)  (\(current.timeRangeText))")
                                         .font(.system(size: 16))
-                                        .foregroundStyle(isFocused ? .black.opacity(0.72) : .white.opacity(0.62))
+                                        .foregroundStyle(isFocused ? .black.opacity(0.75) : .white.opacity(0.65))
                                         .lineLimit(1)
+                                } else if let next = previewEPG?.next {
+                                    Text("\(L("tv.epg.next_prefix")): \(next.title)  (\(next.timeRangeText))")
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(isFocused ? .black.opacity(0.65) : .white.opacity(0.5))
+                                        .lineLimit(1)
+                                } else if programCount == 0 {
+                                    Text(L("tv.epg.no_data_badge"))
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(isFocused ? .black.opacity(0.5) : .orange.opacity(0.75))
                                 }
                             }
 
                             Spacer(minLength: 12)
+
+                            if let count = programCount {
+                                Text(count > 0 ? L("tv.epg.programs_count", count) : L("tv.epg.no_data_badge"))
+                                    .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(
+                                        isFocused
+                                            ? .black.opacity(0.7)
+                                            : (count > 0 ? .green.opacity(0.85) : .white.opacity(0.4))
+                                    )
+                            }
 
                             if isSelected {
                                 Image(systemName: "checkmark.circle.fill")
@@ -562,9 +609,9 @@ struct EPGChannelMappingSheet: View {
                         )
                     }
                     .buttonStyle(AppleTVFlatButtonStyle())
-                    .focused($focusedCandidateId, equals: cand.streamId)
+                    .focused($focusedCandidateId, equals: cand.id)
                     .onAppear {
-                        epgService.requestIfNeeded(streamId: cand.streamId)
+                        epgService.requestPreviewIfNeeded(for: cand)
                     }
                 }
             }

@@ -36,9 +36,9 @@ struct ContinueWatchingShelf: View {
     var body: some View {
         Group {
             if !historyItems.isEmpty {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 14) {
                     Text(L("continue_watching.title"))
-                        .font(.title2.weight(.semibold))
+                        .font(.system(size: 24, weight: .semibold))
                         .padding(.horizontal, 60)
 
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -207,9 +207,9 @@ struct ContinueWatchingSeriesShelf: View {
     var body: some View {
         Group {
             if !entries.isEmpty {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 14) {
                     Text(L("continue_watching.title"))
-                        .font(.title2.weight(.semibold))
+                        .font(.system(size: 24, weight: .semibold))
                         .padding(.horizontal, 60)
 
                     ScrollView(.horizontal, showsIndicators: false) {

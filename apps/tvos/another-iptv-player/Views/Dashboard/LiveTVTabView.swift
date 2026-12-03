@@ -268,46 +268,65 @@ struct LiveTVTabView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView(.vertical, showsIndicators: false) {
-                        LazyVStack(spacing: 8) {
-                            ForEach(Array(activeStreams.enumerated()), id: \.element.id) { idx, item in
-                                let sid = item.stream.streamId
-                                let logo = item.stream.streamIcon.flatMap(URL.init(string:))
-                                LiveChannelRow(
-                                    index: idx + 1,
-                                    name: item.stream.name,
-                                    logoURL: logo,
-                                    epg: epgService.snapshot(for: sid),
-                                    isFavorite: favoritesStore.isFavorite(streamId: sid, type: "live"),
-                                    isFocused: focusedRowId == item.id,
-                                    action: {
-                                        startPlayback(stream: item.stream, in: activeStreams.map(\.stream))
-                                    },
-                                    onToggleFavorite: {
-                                        favoritesStore.toggle(
-                                            playlistId: playlist.id,
-                                            streamId: sid,
-                                            type: "live",
-                                            title: item.stream.name
-                                        )
-                                    },
-                                    onMatchEPG: playlist.kind == .xtream ? {
-                                        epgMappingTarget = EPGChannelMappingTarget(
-                                            streamId: sid,
-                                            channelName: item.stream.name,
-                                            logoURL: logo
-                                        )
-                                    } : nil
-                                )
-                                .focused($focusedRowId, equals: item.id)
-                                .onAppear {
-                                    epgService.requestIfNeeded(streamId: sid)
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: false) {
+                            LazyVStack(spacing: 8) {
+                                ForEach(Array(activeStreams.enumerated()), id: \.element.id) { idx, item in
+                                    let sid = item.stream.streamId
+                                    let logo = item.stream.streamIcon.flatMap(URL.init(string:))
+                                    LiveChannelRow(
+                                        index: idx + 1,
+                                        name: item.stream.name,
+                                        logoURL: logo,
+                                        epg: epgService.snapshot(for: sid),
+                                        isFavorite: favoritesStore.isFavorite(streamId: sid, type: "live"),
+                                        isFocused: focusedRowId == item.id,
+                                        action: {
+                                            startPlayback(stream: item.stream, in: activeStreams.map(\.stream))
+                                        },
+                                        onToggleFavorite: {
+                                            favoritesStore.toggle(
+                                                playlistId: playlist.id,
+                                                streamId: sid,
+                                                type: "live",
+                                                title: item.stream.name
+                                            )
+                                        },
+                                        onMatchEPG: (playlist.kind == .xtream || epgService.hasCustomXMLTVConfigured) ? {
+                                            epgMappingTarget = EPGChannelMappingTarget(
+                                                streamId: sid,
+                                                channelName: item.stream.name,
+                                                logoURL: logo
+                                            )
+                                        } : nil
+                                    )
+                                    .id(item.id)
+                                    .focused($focusedRowId, equals: item.id)
+                                    .onMoveCommand { dir in
+                                        guard activeStreams.count > 1 else { return }
+                                        if dir == .down && idx == activeStreams.count - 1,
+                                           let firstId = activeStreams.first?.id {
+                                            focusedRowId = firstId
+                                            withAnimation(.easeOut(duration: 0.2)) {
+                                                proxy.scrollTo(firstId, anchor: .top)
+                                            }
+                                        } else if dir == .up && idx == 0 && playback.liveSession == nil,
+                                                  let lastId = activeStreams.last?.id {
+                                            focusedRowId = lastId
+                                            withAnimation(.easeOut(duration: 0.2)) {
+                                                proxy.scrollTo(lastId, anchor: .bottom)
+                                            }
+                                        }
+                                    }
+                                    .onAppear {
+                                        epgService.requestIfNeeded(streamId: sid)
+                                    }
                                 }
                             }
+                            .padding(.horizontal, 6)
+                            .padding(.top, 4)
+                            .padding(.bottom, 48)
                         }
-                        .padding(.horizontal, 6)
-                        .padding(.top, 4)
-                        .padding(.bottom, 48)
                     }
                     .focusSection()
                 }
@@ -756,7 +775,7 @@ struct TVGuideTabView: View {
                                         systemImage: isFav ? "heart.slash" : "heart"
                                     )
                                 }
-                                if playlist.kind == .xtream {
+                                if playlist.kind == .xtream || epgService.hasCustomXMLTVConfigured {
                                     Button {
                                         epgMappingTarget = EPGChannelMappingTarget(
                                             streamId: sid,
@@ -832,7 +851,7 @@ struct TVGuideTabView: View {
                     )
                 }
 
-                if playlist.kind == .xtream {
+                if playlist.kind == .xtream || epgService.hasCustomXMLTVConfigured {
                     guideActionPill(
                         title: "EPG",
                         icon: "calendar.badge.clock",

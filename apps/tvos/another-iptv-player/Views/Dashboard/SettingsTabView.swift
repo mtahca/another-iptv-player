@@ -6,7 +6,9 @@ struct SettingsTabView: View {
     let onSwitchPlaylist: () -> Void
     @EnvironmentObject private var contentStore: PlaylistContentStore
     @ObservedObject private var excludedHistoryStore = ContinueWatchingExcludedCategoryStore.shared
+    @ObservedObject private var epgService = TVEPGService.shared
 
+    @State private var customXMLTVInput: String = TVEPGService.shared.customXMLTVURL
     @State private var filterAdultContent: Bool
     @State private var isRefreshing = false
     @State private var isApplyingFilter = false
@@ -39,6 +41,94 @@ struct SettingsTabView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                }
+            }
+
+            Section(L("tv.epg.settings.section")) {
+                TextField(L("tv.epg.settings.url_placeholder"), text: $customXMLTVInput)
+                    .autocorrectionDisabled(true)
+                    .textInputAutocapitalization(.never)
+
+                Button {
+                    epgService.saveCustomXMLTVURL(customXMLTVInput)
+                } label: {
+                    HStack {
+                        Image(systemName: "arrow.down.circle")
+                        Text(L("tv.epg.settings.save_download"))
+                        Spacer()
+                        if epgService.isLoadingXMLTV {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(epgService.isLoadingXMLTV)
+
+                if epgService.hasCustomXMLTVConfigured {
+                    Button {
+                        epgService.loadCustomXMLTVIfConfigured(forceRefresh: true)
+                    } label: {
+                        HStack {
+                            Image(systemName: "arrow.clockwise")
+                            Text(L("tv.epg.settings.refresh_now"))
+                        }
+                    }
+                    .disabled(epgService.isLoadingXMLTV)
+
+                    Button(role: .destructive) {
+                        customXMLTVInput = ""
+                        epgService.clearCustomXMLTVURL()
+                    } label: {
+                        HStack {
+                            Image(systemName: "trash")
+                            Text(L("tv.epg.settings.clear"))
+                        }
+                    }
+                    .disabled(epgService.isLoadingXMLTV)
+                }
+
+                // Inline tvOS-safe source priority selection (avoids tvOS Form Picker push bugs)
+                ForEach(TVEPGSourcePriority.allCases) { option in
+                    Button {
+                        epgService.setSourcePriority(option)
+                    } label: {
+                        HStack {
+                            Text(option.localizedTitle)
+                            Spacer()
+                            if epgService.sourcePriority == option {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Color.accentColor)
+                                    .fontWeight(.bold)
+                            }
+                        }
+                    }
+                }
+
+                // Live XMLTV status / error readout
+                HStack(spacing: 12) {
+                    if epgService.isLoadingXMLTV {
+                        ProgressView()
+                        Text(L("tv.epg.settings.status_loading"))
+                            .foregroundStyle(.secondary)
+                    } else if let err = epgService.xmltvError {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .foregroundStyle(.orange)
+                            .lineLimit(2)
+                    } else if epgService.xmltvChannelCount > 0 || epgService.xmltvProgramCount > 0 {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(L(
+                            "tv.epg.settings.status_ready",
+                            epgService.xmltvChannelCount,
+                            epgService.xmltvProgramCount,
+                            Self.shortTimeString(epgService.xmltvLastUpdated)
+                        ))
+                        .foregroundStyle(.secondary)
+                    } else {
+                        Text(L("tv.epg.settings.status_empty"))
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -113,6 +203,9 @@ struct SettingsTabView: View {
             }
         }
         .navigationTitle(L("dashboard.settings"))
+        .onAppear {
+            customXMLTVInput = epgService.customXMLTVURL
+        }
         .alert(L("loading.error.title"),
                isPresented: Binding(
                 get: { refreshError != nil },
@@ -123,6 +216,12 @@ struct SettingsTabView: View {
         } message: {
             Text(refreshError ?? "")
         }
+    }
+
+    private static func shortTimeString(_ date: Date?) -> String {
+        guard let date else { return "—" }
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
     }
 
     @MainActor

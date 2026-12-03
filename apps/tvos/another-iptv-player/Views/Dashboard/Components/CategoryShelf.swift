@@ -10,8 +10,10 @@ struct CategoryShelf<Item: Identifiable, Card: View>: View {
     var onTitleTap: (() -> Void)? = nil
     @ViewBuilder let card: (Item) -> Card
 
+    @FocusState private var isTitleFocused: Bool
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 14) {
             titleRow
                 .padding(.horizontal, 60)
 
@@ -20,7 +22,7 @@ struct CategoryShelf<Item: Identifiable, Card: View>: View {
                     placeholderRow
                 } else {
                     Text(emptyMessage)
-                        .font(.body)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 60)
                 }
@@ -33,39 +35,62 @@ struct CategoryShelf<Item: Identifiable, Card: View>: View {
                         }
                     }
                     .padding(.horizontal, 60)
-                    .padding(.vertical, 16)
+                    .padding(.vertical, 14)
                 }
             }
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, 8)
         .focusSection()
     }
 
     @ViewBuilder
     private var titleRow: some View {
         if let onTitleTap {
-            Button(action: onTitleTap) {
-                HStack(spacing: 12) {
-                    Text(title)
-                        .font(.title2.weight(.semibold))
-                    Text("\(items.count)")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                    Image(systemName: "chevron.right")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        } else {
             HStack {
+                Button(action: onTitleTap) {
+                    HStack(spacing: 10) {
+                        Text(title)
+                            .font(.system(size: 24, weight: .semibold))
+                            .foregroundStyle(isTitleFocused ? .black : .white)
+                            .lineLimit(1)
+
+                        Text("\(items.count)")
+                            .font(.system(size: 16, weight: .medium).monospacedDigit())
+                            .foregroundStyle(isTitleFocused ? .black.opacity(0.6) : .white.opacity(0.45))
+
+                        if isTitleFocused {
+                            Text(L("category.see_all"))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.black.opacity(0.75))
+                                .padding(.leading, 4)
+                        }
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(isTitleFocused ? .black.opacity(0.75) : .white.opacity(0.45))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(
+                        Capsule()
+                            .fill(isTitleFocused ? Color.white : Color.white.opacity(0.06))
+                    )
+                }
+                .buttonStyle(AppleTVFlatButtonStyle())
+                .scaleEffect(isTitleFocused ? 1.03 : 1.0)
+                .animation(.easeOut(duration: 0.13), value: isTitleFocused)
+                .focused($isTitleFocused)
+
+                Spacer()
+            }
+        } else {
+            HStack(spacing: 10) {
                 Text(title)
-                    .font(.title2.weight(.semibold))
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(.white)
                 Text("\(items.count)")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 16, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.45))
                 Spacer()
             }
         }

@@ -14,6 +14,8 @@ private enum PlayerControl: Hashable {
     case stats
     case settings
     case scrubber
+    case errorRetry
+    case errorNext
 }
 
 /// Metadata needed to upsert a `DBWatchHistory` row for the currently playing
@@ -124,14 +126,18 @@ struct PlayerView: View {
     }
     private var currentEPG: TVEPGSnapshot? {
         let _ = epgMappingStore.version
+        let _ = epgService.xmltvVersion
         guard let sid = currentLiveStreamId else { return nil }
         return epgService.snapshot(for: sid)
     }
-    private var canGoPrevious: Bool { currentIndex > 0 }
-    private var canGoNext: Bool { currentIndex < items.count - 1 }
+    private var canGoPrevious: Bool { isLiveStream ? items.count > 1 : currentIndex > 0 }
+    private var canGoNext: Bool { isLiveStream ? items.count > 1 : currentIndex < items.count - 1 }
     private var hasMultipleItems: Bool { items.count > 1 }
     private var hasLiveCategories: Bool {
         isLiveStream && (!contentStore.liveCategories.isEmpty || !contentStore.liveStreams.isEmpty)
+    }
+    private var canMatchEPG: Bool {
+        epgService.activePlaylist?.kind == .xtream || epgService.hasCustomXMLTVConfigured
     }
 
     private let autoHideSeconds: UInt64 = 5
@@ -151,8 +157,8 @@ struct PlayerView: View {
             .ignoresSafeArea()
 
             // Fullscreen Siri Remote focus receiver (clickpad + touch surface swipes).
-            // Active only when fullscreen interactive and no overlay/drawer/modal is open.
-            if isInteractive && !controlsVisible && !showChannelList && !showCategoryList && !showSettings && epgMappingTarget == nil {
+            // Active only when fullscreen interactive and no overlay/drawer/modal/error is open.
+            if isInteractive && !controlsVisible && !showChannelList && !showCategoryList && !showSettings && epgMappingTarget == nil && player.playbackError == nil {
                 Color.clear
                     .contentShape(Rectangle())
                     .focusable(true)
@@ -165,8 +171,15 @@ struct PlayerView: View {
                     }
             }
 
-            if isInteractive, let error = player.errorMessage {
-                errorOverlay(error)
+            if isInteractive && player.isConnecting && player.playbackError == nil && !showChannelList && !showCategoryList {
+                connectingBadge
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+
+            if isInteractive, let playbackError = player.playbackError, !showChannelList && !showCategoryList {
+                errorOverlay(playbackError)
+                    .transition(.opacity)
             }
 
             // Lightweight live channel zapper HUD (shown briefly when zapping Up/Down)
@@ -232,7 +245,7 @@ struct PlayerView: View {
                     onToggleFavorite: { item in
                         toggleFavorite(for: item)
                     },
-                    onMatchEPG: epgService.activePlaylist?.kind == .xtream ? { item in
+                    onMatchEPG: canMatchEPG ? { item in
                         guard let raw = item.historyTags?.streamId, let sid = Int(raw) else { return }
                         showChannelList = false
                         epgMappingTarget = EPGChannelMappingTarget(
@@ -295,7 +308,7 @@ struct PlayerView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
-            player.load(currentItem.url, startAt: resumeStartSeconds(for: currentItem))
+            player.load(currentItem.url, startAt: resumeStartSeconds(for: currentItem), isLive: isLiveStream)
             prefetchEPGAroundCurrent()
             startSaveHistoryTimer()
             if isLiveStream {
@@ -557,12 +570,24 @@ struct PlayerView: View {
 
     private func playPrevious(showFullControls: Bool = true) {
         guard canGoPrevious else { return }
-        load(index: currentIndex - 1, showFullControls: showFullControls)
+        let target: Int
+        if isLiveStream && items.count > 1 {
+            target = (currentIndex - 1 + items.count) % items.count
+        } else {
+            target = currentIndex - 1
+        }
+        load(index: target, showFullControls: showFullControls)
     }
 
     private func playNext(showFullControls: Bool = true) {
         guard canGoNext else { return }
-        load(index: currentIndex + 1, showFullControls: showFullControls)
+        let target: Int
+        if isLiveStream && items.count > 1 {
+            target = (currentIndex + 1) % items.count
+        } else {
+            target = currentIndex + 1
+        }
+        load(index: target, showFullControls: showFullControls)
     }
 
     private func load(index: Int, showFullControls: Bool) {
@@ -572,7 +597,7 @@ struct PlayerView: View {
         if onClosePlayer != nil {
             TVPlaybackCoordinator.shared.updateNowPlaying(item: currentItem)
         }
-        player.load(currentItem.url, startAt: resumeStartSeconds(for: currentItem))
+        player.load(currentItem.url, startAt: resumeStartSeconds(for: currentItem), isLive: isLiveStream)
         prefetchEPGAroundCurrent()
         if showFullControls {
             presentControls()
@@ -583,13 +608,14 @@ struct PlayerView: View {
     }
 
     private func prefetchEPGAroundCurrent() {
-        guard isLiveStream else { return }
-        let lo = max(0, currentIndex - 2)
-        let hi = min(items.count - 1, currentIndex + 2)
-        guard lo <= hi else { return }
-        let ids = (lo...hi).compactMap { idx -> Int? in
-            guard let raw = items[idx].historyTags?.streamId else { return nil }
-            return Int(raw)
+        guard isLiveStream, !items.isEmpty else { return }
+        let count = items.count
+        var ids: [Int] = []
+        for offset in -2...2 {
+            let idx = (currentIndex + offset + count) % count
+            if let raw = items[idx].historyTags?.streamId, let sid = Int(raw), !ids.contains(sid) {
+                ids.append(sid)
+            }
         }
         epgService.prefetch(streamIds: ids)
     }
@@ -794,16 +820,138 @@ struct PlayerView: View {
         }
     }
 
-    private func errorOverlay(_ error: String) -> some View {
-        VStack(spacing: 16) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 64))
-                .foregroundStyle(.red)
-            Text(error)
-                .font(.title3)
+    private var connectingBadge: some View {
+        HStack(spacing: 14) {
+            ProgressView()
+                .tint(.white)
+            Text(L("tv.playback.connecting"))
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 16)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color.black.opacity(0.62), in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+        )
+    }
+
+    private func errorOverlay(_ error: MPVPlaybackError) -> some View {
+        let isSource = error.origin == .streamSource
+        let badgeColor: Color = isSource ? .orange : .red
+        let iconName = isSource ? "antenna.radiowaves.left.and.right.slash" : "exclamationmark.triangle.fill"
+        let retryFocused = focusedControl == .errorRetry
+        let nextFocused = focusedControl == .errorNext
+
+        return VStack(spacing: 20) {
+            HStack(spacing: 10) {
+                Image(systemName: iconName)
+                    .font(.system(size: 18, weight: .bold))
+                Text(L(isSource ? "tv.playback.badge.source" : "tv.playback.badge.player"))
+                    .font(.system(size: 15, weight: .bold))
+                    .tracking(0.8)
+            }
+            .foregroundStyle(badgeColor)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 7)
+            .background(badgeColor.opacity(0.18), in: Capsule())
+            .overlay(Capsule().strokeBorder(badgeColor.opacity(0.45), lineWidth: 1))
+
+            Text(L(error.titleKey))
+                .font(.title2.weight(.bold))
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 80)
+
+            Text(L(error.detailKey))
+                .font(.callout)
+                .foregroundStyle(.white.opacity(0.78))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 740)
+
+            if !error.technicalDetail.isEmpty {
+                Text(error.technicalDetail)
+                    .font(.system(size: 15, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .frame(maxWidth: 780)
+            }
+
+            HStack(spacing: 18) {
+                Button {
+                    load(index: currentIndex, showFullControls: false)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 18, weight: .semibold))
+                        Text(L("tv.playback.retry"))
+                            .font(.system(size: 20, weight: .semibold))
+                    }
+                    .foregroundStyle(retryFocused ? .black : .white)
+                    .padding(.horizontal, 26)
+                    .padding(.vertical, 13)
+                    .background(
+                        Capsule().fill(retryFocused ? Color.white : Color.white.opacity(0.16))
+                    )
+                }
+                .buttonStyle(AppleTVFlatButtonStyle())
+                .scaleEffect(retryFocused ? 1.05 : 1.0)
+                .animation(.easeOut(duration: 0.13), value: retryFocused)
+                .focused($focusedControl, equals: .errorRetry)
+
+                if canGoNext {
+                    Button {
+                        playNext(showFullControls: false)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(L("tv.playback.next_channel"))
+                                .font(.system(size: 20, weight: .semibold))
+                            Image(systemName: "forward.end.fill")
+                                .font(.system(size: 18, weight: .semibold))
+                        }
+                        .foregroundStyle(nextFocused ? .black : .white)
+                        .padding(.horizontal, 26)
+                        .padding(.vertical, 13)
+                        .background(
+                            Capsule().fill(nextFocused ? Color.white : Color.accentColor.opacity(0.75))
+                        )
+                    }
+                    .buttonStyle(AppleTVFlatButtonStyle())
+                    .scaleEffect(nextFocused ? 1.05 : 1.0)
+                    .animation(.easeOut(duration: 0.13), value: nextFocused)
+                    .focused($focusedControl, equals: .errorNext)
+                }
+            }
+            .padding(.top, 6)
+        }
+        .padding(.horizontal, 48)
+        .padding(.vertical, 36)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(badgeColor.opacity(0.32), lineWidth: 1.5)
+        )
+        .onMoveCommand { direction in
+            if isLiveStream {
+                switch direction {
+                case .up:
+                    if canGoNext { playNext(showFullControls: false) }
+                case .down:
+                    if canGoPrevious { playPrevious(showFullControls: false) }
+                default:
+                    break
+                }
+            }
+        }
+        .onAppear {
+            DispatchQueue.main.async {
+                focusedControl = canGoNext ? .errorNext : .errorRetry
+            }
         }
     }
 
@@ -901,7 +1049,7 @@ struct PlayerView: View {
                             action: { playNext(showFullControls: true) }
                         )
                     }
-                    if let sid = currentLiveStreamId, epgService.activePlaylist?.kind == .xtream {
+                    if let sid = currentLiveStreamId, canMatchEPG {
                         circleIconButton(
                             systemName: "calendar.badge.clock",
                             isEnabled: true,
@@ -1432,6 +1580,17 @@ private struct LiveChannelDrawer: View {
                                 .onMoveCommand { dir in
                                     if dir == .left, let onOpenCategories {
                                         onOpenCategories()
+                                    } else if dir == .down && idx == items.count - 1 && items.count > 1 {
+                                        focusedIndex = 0
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            proxy.scrollTo(0, anchor: .top)
+                                        }
+                                    } else if dir == .up && idx == 0 && items.count > 1 {
+                                        let last = items.count - 1
+                                        focusedIndex = last
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            proxy.scrollTo(last, anchor: .bottom)
+                                        }
                                     }
                                 }
                                 .onPlayPauseCommand {

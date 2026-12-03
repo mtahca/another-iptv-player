@@ -27,6 +27,20 @@ public nonisolated struct MPVTrack: Identifiable, Hashable, Sendable {
     }
 }
 
+public nonisolated struct MPVPlaybackError: Equatable, Sendable {
+    public enum Origin: Equatable, Sendable {
+        /// Server returned 404/403/5xx, timed out, closed with empty stream, or sent invalid stream data.
+        case streamSource
+        /// Local video/audio decoder or output pipeline failed.
+        case player
+    }
+
+    public let origin: Origin
+    public let titleKey: String
+    public let detailKey: String
+    public let technicalDetail: String
+}
+
 /// Main-actor observable wrapper consumed by SwiftUI views. All libmpv C state,
 /// background queue work, and C callbacks live in `nonisolated MPVCore` so
 /// `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` never triggers actor-executor
@@ -34,10 +48,12 @@ public nonisolated struct MPVTrack: Identifiable, Hashable, Sendable {
 @MainActor
 public final class MPVPlayer: ObservableObject {
     @Published public private(set) var isPaused = true
+    @Published public private(set) var isConnecting = false
     @Published public private(set) var position: TimeInterval = 0
     @Published public private(set) var duration: TimeInterval = 0
     @Published public private(set) var mediaTitle: String = ""
     @Published public private(set) var errorMessage: String?
+    @Published public private(set) var playbackError: MPVPlaybackError?
     @Published public private(set) var deliveredFPS: Double = 0
     @Published public private(set) var streamFPS: Double = 0
     @Published public private(set) var droppedFrameCount: Int64 = 0
@@ -74,14 +90,16 @@ public final class MPVPlayer: ObservableObject {
         core.dispose()
     }
 
-    public func load(_ url: URL, startAt seconds: TimeInterval = 0) {
+    public func load(_ url: URL, startAt seconds: TimeInterval = 0, isLive: Bool = false) {
         errorMessage = nil
+        playbackError = nil
+        isConnecting = true
         streamFPS = 0
         deliveredFPS = 0
         videoWidth = 0
         videoHeight = 0
         isHDR = false
-        core.load(url, startAt: seconds)
+        core.load(url, startAt: seconds, isLive: isLive)
     }
 
     public func play() { core.setPaused(false) }
@@ -95,11 +113,19 @@ public final class MPVPlayer: ObservableObject {
 
     // MARK: - Main-actor property updates called from MPVCore
 
-    fileprivate func applyPosition(_ v: TimeInterval) { position = v }
+    fileprivate func applyPosition(_ v: TimeInterval) {
+        position = v
+        if v > 0 && isConnecting { isConnecting = false }
+    }
     fileprivate func applyDuration(_ v: TimeInterval) { duration = v }
     fileprivate func applyPaused(_ v: Bool) { isPaused = v }
     fileprivate func applyMediaTitle(_ v: String) { mediaTitle = v }
-    fileprivate func applyError(_ v: String) { errorMessage = v }
+    fileprivate func applyConnecting(_ v: Bool) { isConnecting = v }
+    fileprivate func applyPlaybackError(_ err: MPVPlaybackError) {
+        isConnecting = false
+        playbackError = err
+        errorMessage = L(err.titleKey)
+    }
     fileprivate func applyDeliveredFPS(_ v: Double) { deliveredFPS = v }
     fileprivate func applyStreamFPS(_ v: Double, fallbackOnly: Bool) {
         if !fallbackOnly || streamFPS == 0 {
@@ -110,7 +136,10 @@ public final class MPVPlayer: ObservableObject {
     fileprivate func applyDelayedFrames(_ v: Int64) { delayedFrameCount = v }
     fileprivate func applyVideoCodec(_ v: String) { videoCodec = v }
     fileprivate func applyHwdecCurrent(_ v: String) { hwdecCurrent = v }
-    fileprivate func applyVideoWidth(_ v: Int) { videoWidth = v }
+    fileprivate func applyVideoWidth(_ v: Int) {
+        videoWidth = v
+        if v > 0 && isConnecting { isConnecting = false }
+    }
     fileprivate func applyVideoHeight(_ v: Int) { videoHeight = v }
     fileprivate func applyIsHDR(_ v: Bool) { isHDR = v }
     fileprivate func applyTracks(video: [MPVTrack], audio: [MPVTrack], sub: [MPVTrack]) {
@@ -136,10 +165,13 @@ private final nonisolated class MPVCore: @unchecked Sendable {
     private var mpv: OpaquePointer?
     private var retained: Unmanaged<MPVCore>?
     private var isDisposed = false
-    private var pendingLoad: (url: URL, startAt: TimeInterval)?
+    private var pendingLoad: (url: URL, startAt: TimeInterval, isLive: Bool)?
     private weak var owner: MPVPlayer?
 
     private var lastPositionPublishAt: CFTimeInterval = 0
+    private var recentErrorLogs: [String] = []
+    private var currentLoadIsLive = false
+    private var currentLoadRenderedMedia = false
 
     func bind(owner: MPVPlayer) {
         stateLock.lock()
@@ -164,19 +196,19 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         stateLock.unlock()
 
         if let queued {
-            load(queued.url, startAt: queued.startAt)
+            load(queued.url, startAt: queued.startAt, isLive: queued.isLive)
         }
     }
 
-    func load(_ url: URL, startAt seconds: TimeInterval) {
-        NSLog("MPVPlayer: loading %@ startAt=%f", url.absoluteString, seconds)
+    func load(_ url: URL, startAt seconds: TimeInterval, isLive: Bool) {
+        NSLog("MPVPlayer: loading %@ startAt=%f isLive=%d", url.absoluteString, seconds, isLive ? 1 : 0)
         stateLock.lock()
         if isDisposed {
             stateLock.unlock()
             return
         }
         if mpv == nil {
-            pendingLoad = (url, seconds)
+            pendingLoad = (url, seconds, isLive)
             stateLock.unlock()
             return
         }
@@ -184,6 +216,9 @@ private final nonisolated class MPVCore: @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self, let handle = self.activeHandle() else { return }
+            self.recentErrorLogs.removeAll()
+            self.currentLoadIsLive = isLive
+            self.currentLoadRenderedMedia = false
             // mpv 0.38+ loadfile syntax: loadfile <url> <flags> [<index> [<options>]]
             var tokens = ["loadfile", url.absoluteString, "replace"]
             if seconds > 1.0 {
@@ -396,12 +431,22 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         switch ev.event_id {
         case MPV_EVENT_PROPERTY_CHANGE:
             publishProperty(handle: handle, replyId: ev.reply_userdata)
+        case MPV_EVENT_PLAYBACK_RESTART:
+            currentLoadRenderedMedia = true
+            notifyOwner { $0.applyConnecting(false) }
         case MPV_EVENT_LOG_MESSAGE:
             if let data = ev.data {
                 let msg = data.assumingMemoryBound(to: mpv_event_log_message.self).pointee
                 let prefix = msg.prefix.map { String(cString: $0) } ?? ""
                 let text = msg.text.map { String(cString: $0) } ?? ""
                 let clean = text.trimmingCharacters(in: .newlines)
+                if msg.log_level.rawValue <= MPV_LOG_LEVEL_WARN.rawValue && !clean.isEmpty {
+                    let entry = prefix.isEmpty ? clean : "[\(prefix)] \(clean)"
+                    recentErrorLogs.append(entry)
+                    if recentErrorLogs.count > 16 {
+                        recentErrorLogs.removeFirst(recentErrorLogs.count - 16)
+                    }
+                }
                 #if DEBUG
                 print("mpv[\(prefix)]: \(clean)")
                 fflush(stdout)
@@ -413,12 +458,99 @@ private final nonisolated class MPVCore: @unchecked Sendable {
             if let data = ev.data {
                 let end = data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
                 if end.reason == MPV_END_FILE_REASON_ERROR {
-                    postError("playback ended: \(String(cString: mpv_error_string(end.error)))")
+                    let mpvErrText = String(cString: mpv_error_string(end.error))
+                    let classified = classifyError(mpvErrorCode: end.error, mpvErrorText: mpvErrText, logs: recentErrorLogs)
+                    postPlaybackError(classified)
+                } else if end.reason == MPV_END_FILE_REASON_EOF && currentLoadIsLive && !currentLoadRenderedMedia {
+                    let detail = recentErrorLogs.last ?? "EOF (no media data received)"
+                    postPlaybackError(MPVPlaybackError(
+                        origin: .streamSource,
+                        titleKey: "tv.playback.err.empty.title",
+                        detailKey: "tv.playback.err.empty.detail",
+                        technicalDetail: detail
+                    ))
                 }
             }
         default:
             break
         }
+    }
+
+    private func classifyError(mpvErrorCode: CInt, mpvErrorText: String, logs: [String]) -> MPVPlaybackError {
+        let joined = logs.joined(separator: " | ").lowercased()
+        let lastLog = logs.last ?? ""
+        let tech = lastLog.isEmpty ? "mpv: \(mpvErrorText)" : "\(lastLog) · mpv: \(mpvErrorText)"
+
+        if joined.contains("404") || joined.contains("not found") {
+            return MPVPlaybackError(
+                origin: .streamSource,
+                titleKey: "tv.playback.err.not_found.title",
+                detailKey: "tv.playback.err.not_found.detail",
+                technicalDetail: tech
+            )
+        }
+        if joined.contains("401") || joined.contains("403")
+            || joined.contains("unauthorized") || joined.contains("forbidden") {
+            return MPVPlaybackError(
+                origin: .streamSource,
+                titleKey: "tv.playback.err.auth.title",
+                detailKey: "tv.playback.err.auth.detail",
+                technicalDetail: tech
+            )
+        }
+        if joined.contains("500") || joined.contains("502") || joined.contains("503") || joined.contains("504")
+            || joined.contains("timed out") || joined.contains("timeout")
+            || joined.contains("connection refused") || joined.contains("failed to resolve")
+            || joined.contains("server returned") || joined.contains("reset by peer")
+            || joined.contains("broken pipe") || joined.contains("network is unreachable") {
+            return MPVPlaybackError(
+                origin: .streamSource,
+                titleKey: "tv.playback.err.server.title",
+                detailKey: "tv.playback.err.server.detail",
+                technicalDetail: tech
+            )
+        }
+        if joined.contains("failed to recognize file format")
+            || joined.contains("invalid data found")
+            || joined.contains("no video or audio streams")
+            || joined.contains("nothing to play")
+            || joined.contains("end of file")
+            || mpvErrorCode == MPV_ERROR_UNKNOWN_FORMAT.rawValue
+            || mpvErrorCode == MPV_ERROR_NOTHING_TO_PLAY.rawValue {
+            return MPVPlaybackError(
+                origin: .streamSource,
+                titleKey: "tv.playback.err.empty.title",
+                detailKey: "tv.playback.err.empty.detail",
+                technicalDetail: tech
+            )
+        }
+        if joined.contains("decoder") || joined.contains("codec")
+            || joined.contains("video_out") || joined.contains("moltenvk")
+            || joined.contains("vulkan") || joined.contains("audiounit")
+            || joined.contains("avfoundation") || joined.contains("videotoolbox")
+            || mpvErrorCode == MPV_ERROR_VO_INIT_FAILED.rawValue
+            || mpvErrorCode == MPV_ERROR_AO_INIT_FAILED.rawValue {
+            return MPVPlaybackError(
+                origin: .player,
+                titleKey: "tv.playback.err.decoder.title",
+                detailKey: "tv.playback.err.decoder.detail",
+                technicalDetail: tech
+            )
+        }
+        if mpvErrorCode == MPV_ERROR_LOADING_FAILED.rawValue {
+            return MPVPlaybackError(
+                origin: .streamSource,
+                titleKey: "tv.playback.err.server.title",
+                detailKey: "tv.playback.err.server.detail",
+                technicalDetail: tech
+            )
+        }
+        return MPVPlaybackError(
+            origin: .player,
+            titleKey: "tv.playback.err.generic.title",
+            detailKey: "tv.playback.err.generic.detail",
+            technicalDetail: tech
+        )
     }
 
     private func publishProperty(handle: OpaquePointer, replyId: UInt64) {
@@ -547,8 +679,17 @@ private final nonisolated class MPVCore: @unchecked Sendable {
     }
 
     private func postError(_ msg: String) {
-        NSLog("MPVPlayer: %@", msg)
-        notifyOwner { $0.applyError(msg) }
+        postPlaybackError(MPVPlaybackError(
+            origin: .player,
+            titleKey: "tv.playback.err.decoder.title",
+            detailKey: "tv.playback.err.decoder.detail",
+            technicalDetail: msg
+        ))
+    }
+
+    private func postPlaybackError(_ err: MPVPlaybackError) {
+        NSLog("MPVPlayer error [%@]: %@", err.titleKey, err.technicalDetail)
+        notifyOwner { $0.applyPlaybackError(err) }
     }
 
     private func destroyHandleSync() {
