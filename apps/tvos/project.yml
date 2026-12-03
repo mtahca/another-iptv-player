@@ -53,7 +53,7 @@ targets:
       properties:
         CFBundleDisplayName: Odin Stream
         CFBundleShortVersionString: "2.0.0"
-        CFBundleVersion: "5"
+        CFBundleVersion: "6"
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -104,6 +104,8 @@ targets:
           - -lswscale
           - -luchardet
           - -lxml2
+          - -framework
+          - AVKit
         CODE_SIGN_STYLE: Automatic
     dependencies:
       - package: GRDB

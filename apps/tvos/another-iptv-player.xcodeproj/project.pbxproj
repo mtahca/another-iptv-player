@@ -510,6 +510,8 @@
 					"-lswscale",
 					"-luchardet",
 					"-lxml2",
+					"-framework",
+					"AVKit",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "com.mtahca.odinstream";
 				PRODUCT_NAME = "another-iptv-player";
@@ -689,6 +691,8 @@
 					"-lswscale",
 					"-luchardet",
 					"-lxml2",
+					"-framework",
+					"AVKit",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "com.mtahca.odinstream";
 				PRODUCT_NAME = "another-iptv-player";

@@ -68,7 +68,10 @@ final class MPVVideoView: GLKView {
     /// so Match Frame Rate switches HDMI output cleanly (e.g. 4K 60Hz / 50Hz / 24Hz).
     func updateDisplayCriteria(refreshRate: Double, width: Int, height: Int) {
         #if !targetEnvironment(simulator)
-        guard let window else { return }
+        // Reference AVDisplayManager directly so DEAD_CODE_STRIPPING never drops
+        // AVKit.framework (which provides the UIWindow.avDisplayManager category).
+        _ = AVDisplayManager.self
+        guard let window, window.responds(to: NSSelectorFromString("avDisplayManager")) else { return }
         guard width > 0, height > 0, refreshRate >= 23.0, refreshRate <= 61.0 else { return }
         let quantized = Float((refreshRate * 100).rounded() / 100)
         guard abs(quantized - lastAppliedRefreshRate) >= 0.05 else { return }
@@ -101,7 +104,9 @@ final class MPVVideoView: GLKView {
     /// on the main thread before SwiftUI tears down the view / player.
     func teardown() {
         #if !targetEnvironment(simulator)
-        window?.avDisplayManager.preferredDisplayCriteria = nil
+        if let window, window.responds(to: NSSelectorFromString("avDisplayManager")) {
+            window.avDisplayManager.preferredDisplayCriteria = nil
+        }
         #endif
         displayLink?.invalidate()
         displayLink = nil
