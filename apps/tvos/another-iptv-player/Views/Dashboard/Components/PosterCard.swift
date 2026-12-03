@@ -15,6 +15,39 @@ struct AppleTVFlatButtonStyle: ButtonStyle {
     }
 }
 
+/// Non-intrusive top-center toast pill for instant action confirmations (e.g. Favorites).
+struct TVToastBannerOverlay: View {
+    @ObservedObject private var toastCenter = TVToastCenter.shared
+
+    var body: some View {
+        VStack {
+            if let toast = toastCenter.current {
+                HStack(spacing: 12) {
+                    Image(systemName: toast.icon)
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(toast.accentPink ? .pink : .white)
+                    Text(toast.message)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 26)
+                .padding(.vertical, 14)
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(Color.black.opacity(0.72), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.4), radius: 16, y: 8)
+                .padding(.top, 36)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            Spacer()
+        }
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.2), value: toastCenter.current)
+    }
+}
+
 // MARK: - Shared Apple TV Compact Channel Visual Primitives
 
 /// Downsampled, crisp channel logo badge. Decodes giant provider PNGs into a
@@ -175,6 +208,9 @@ struct LiveChannelRow: View {
         .scaleEffect(isFocused ? 1.012 : 1.0)
         .shadow(color: isFocused ? .black.opacity(0.32) : .clear, radius: 12, y: 5)
         .animation(.easeOut(duration: 0.14), value: isFocused)
+        .onPlayPauseCommand {
+            onToggleFavorite()
+        }
         .contextMenu {
             Button {
                 onToggleFavorite()
@@ -290,6 +326,9 @@ struct CompactChannelCard: View {
             }
             .padding(.horizontal, 4)
             .frame(width: cardWidth, alignment: .leading)
+        }
+        .onPlayPauseCommand {
+            onToggleFavorite?()
         }
         .contextMenu {
             if let onToggleFavorite {

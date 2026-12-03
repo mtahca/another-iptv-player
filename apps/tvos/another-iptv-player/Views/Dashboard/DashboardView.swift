@@ -8,16 +8,22 @@ struct DashboardView: View {
     @StateObject private var contentStore = PlaylistContentStore.shared
     @ObservedObject private var epgService = TVEPGService.shared
     @ObservedObject private var favoritesStore = TVFavoritesStore.shared
+    @ObservedObject private var playback = TVPlaybackCoordinator.shared
 
-    @AppStorage("dashboard_selected_tab_v2") private var savedTab: Int = 0
+    @AppStorage("dashboard_selected_tab_v3") private var savedTab: Int = 0
     @State private var selectedTab: Int = 0
+    @FocusState private var focusedBarButton: NowPlayingBarButton?
+
+    private enum NowPlayingBarButton: Hashable {
+        case resumeFullScreen, stop
+    }
 
     private var tabBinding: Binding<Int> {
         Binding(
             get: { selectedTab },
             set: { newTab in
                 selectedTab = newTab
-                if newTab != 1 && newTab != 6 { savedTab = newTab }
+                if newTab != 1 && newTab != 7 { savedTab = newTab }
             }
         )
     }
@@ -28,77 +34,77 @@ struct DashboardView: View {
 
     var body: some View {
         ZStack {
-            // Subtle Apple TV dark obsidian gradient backdrop
-            LinearGradient(
-                colors: [
-                    Color(red: 0.06, green: 0.07, blue: 0.10),
-                    Color(red: 0.03, green: 0.03, blue: 0.05),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+            // Subtle Apple TV dark obsidian gradient backdrop (hidden behind live video when playing)
+            if playback.liveSession == nil {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.06, green: 0.07, blue: 0.10),
+                        Color(red: 0.03, green: 0.03, blue: 0.05),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .ignoresSafeArea()
+            }
 
-            if isInitialLoading {
-                loadingOverlay
-            } else {
-                TabView(selection: tabBinding) {
-                    Tab(L("tv.tab.home"), systemImage: "house", value: 0) {
-                        NavigationStack {
-                            HomeTabView(playlist: playlist)
-                                .environmentObject(contentStore)
+            // Persistent Live TV Player layer — stays alive when user double-presses Left to open Main Menu!
+            if let session = playback.liveSession {
+                PlayerView(
+                    items: session.items,
+                    startIndex: session.startIndex,
+                    activeCategoryId: session.categoryId,
+                    isInteractive: playback.isFullScreen,
+                    onMinimizeToMenu: {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            playback.minimizeToMenu()
+                        }
+                    },
+                    onClosePlayer: {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            playback.stopLive()
                         }
                     }
+                )
+                .id(session.id)
+                .zIndex(playback.isFullScreen ? 20 : 1)
+                .allowsHitTesting(playback.isFullScreen)
+            }
 
-                    Tab(L("dashboard.search"), systemImage: "magnifyingglass", value: 1, role: .search) {
-                        NavigationStack {
-                            SearchTabView(playlist: playlist)
-                                .environmentObject(contentStore)
-                        }
+            if !playback.isFullScreen {
+                ZStack {
+                    if playback.liveSession != nil {
+                        // Sleek frosted dark veil so Main Menu stays crisp while live broadcast plays behind it
+                        Color.black.opacity(0.68)
+                            .ignoresSafeArea()
+                            .allowsHitTesting(false)
                     }
 
-                    Tab(L("favorites.title"), systemImage: "heart", value: 2) {
-                        NavigationStack {
-                            FavoritesTabView(playlist: playlist)
-                                .environmentObject(contentStore)
-                        }
-                    }
+                    if isInitialLoading {
+                        loadingOverlay
+                    } else {
+                        VStack(spacing: 0) {
+                            if playback.liveSession != nil {
+                                nowPlayingReturnBar
+                                    .focusSection()
+                            }
 
-                    Tab(L("dashboard.live"), systemImage: "dot.radiowaves.left.and.right", value: 3) {
-                        NavigationStack {
-                            LiveTVTabView(playlist: playlist)
-                                .environmentObject(contentStore)
-                        }
-                    }
-
-                    Tab(L("dashboard.movies"), systemImage: "film", value: 4) {
-                        NavigationStack {
-                            MoviesTabView(playlist: playlist)
-                                .environmentObject(contentStore)
-                        }
-                    }
-
-                    Tab(L("dashboard.series"), systemImage: "play.tv", value: 5) {
-                        NavigationStack {
-                            SeriesTabView(playlist: playlist)
-                                .environmentObject(contentStore)
-                        }
-                    }
-
-                    Tab(L("dashboard.settings"), systemImage: "gearshape", value: 6) {
-                        NavigationStack {
-                            SettingsTabView(playlist: playlist, onSwitchPlaylist: onSwitchPlaylist)
-                                .environmentObject(contentStore)
+                            mainTabView
                         }
                     }
                 }
-                .tabViewStyle(.sidebarAdaptable)
+                .zIndex(10)
+                .transition(.opacity)
             }
+
+            TVToastBannerOverlay()
+                .zIndex(50)
         }
+        .animation(.easeInOut(duration: 0.22), value: playback.isFullScreen)
         .task {
             selectedTab = savedTab
         }
         .task(id: playlist.id) {
+            playback.stopLive()
             epgService.configure(playlist: playlist)
             await favoritesStore.load(playlistId: playlist.id, force: true)
             await contentStore.loadPlaylist(playlist)
@@ -127,6 +133,164 @@ struct DashboardView: View {
         }
     }
 
+    private var mainTabView: some View {
+        TabView(selection: tabBinding) {
+            Tab(L("tv.tab.home"), systemImage: "house", value: 0) {
+                NavigationStack {
+                    HomeTabView(playlist: playlist)
+                        .environmentObject(contentStore)
+                }
+            }
+
+            Tab(L("dashboard.search"), systemImage: "magnifyingglass", value: 1, role: .search) {
+                NavigationStack {
+                    SearchTabView(playlist: playlist)
+                        .environmentObject(contentStore)
+                }
+            }
+
+            Tab(L("favorites.title"), systemImage: "heart", value: 2) {
+                NavigationStack {
+                    FavoritesTabView(playlist: playlist)
+                        .environmentObject(contentStore)
+                }
+            }
+
+            Tab(L("dashboard.live"), systemImage: "dot.radiowaves.left.and.right", value: 3) {
+                NavigationStack {
+                    LiveTVTabView(playlist: playlist)
+                        .environmentObject(contentStore)
+                }
+            }
+
+            Tab(L("tv.tab.guide"), systemImage: "calendar.day.timeline.left", value: 4) {
+                NavigationStack {
+                    TVGuideTabView(playlist: playlist)
+                        .environmentObject(contentStore)
+                }
+            }
+
+            Tab(L("dashboard.movies"), systemImage: "film", value: 5) {
+                NavigationStack {
+                    MoviesTabView(playlist: playlist)
+                        .environmentObject(contentStore)
+                }
+            }
+
+            Tab(L("dashboard.series"), systemImage: "play.tv", value: 6) {
+                NavigationStack {
+                    SeriesTabView(playlist: playlist)
+                        .environmentObject(contentStore)
+                }
+            }
+
+            Tab(L("dashboard.settings"), systemImage: "gearshape", value: 7) {
+                NavigationStack {
+                    SettingsTabView(playlist: playlist, onSwitchPlaylist: {
+                        playback.stopLive()
+                        onSwitchPlaylist()
+                    })
+                    .environmentObject(contentStore)
+                }
+            }
+        }
+        .tabViewStyle(.sidebarAdaptable)
+    }
+
+    private var nowPlayingReturnBar: some View {
+        let currentEPGTitle = playback.currentStreamId.flatMap { epgService.snapshot(for: $0)?.current?.title }
+        let isResumeFocused = focusedBarButton == .resumeFullScreen
+        let isStopFocused = focusedBarButton == .stop
+
+        return HStack(spacing: 16) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 9, height: 9)
+
+                Text(L("player.live_badge"))
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Color.red.opacity(0.85), in: Capsule())
+
+                ChannelLogoBadge(url: playback.currentLogoURL, width: 38, height: 26, cornerRadius: 6)
+
+                Text(playback.currentTitle)
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                if let currentEPGTitle, !currentEPGTitle.isEmpty {
+                    Text("·")
+                        .foregroundStyle(.white.opacity(0.4))
+                    Text(currentEPGTitle)
+                        .font(.system(size: 17))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 16)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    playback.returnToFullScreen()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 15, weight: .bold))
+                    Text(L("tv.player.return_fullscreen"))
+                        .font(.system(size: 17, weight: .semibold))
+                }
+                .foregroundStyle(isResumeFocused ? .black : .white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+                .background(
+                    Capsule()
+                        .fill(isResumeFocused ? Color.white : Color.accentColor.opacity(0.78))
+                )
+            }
+            .buttonStyle(AppleTVFlatButtonStyle())
+            .scaleEffect(isResumeFocused ? 1.04 : 1.0)
+            .animation(.easeOut(duration: 0.13), value: isResumeFocused)
+            .focused($focusedBarButton, equals: .resumeFullScreen)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    playback.stopLive()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                    Text(L("tv.player.stop_playback"))
+                        .font(.system(size: 16, weight: .semibold))
+                }
+                .foregroundStyle(isStopFocused ? .black : .white.opacity(0.9))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(
+                    Capsule()
+                        .fill(isStopFocused ? Color.white : Color.white.opacity(0.14))
+                )
+            }
+            .buttonStyle(AppleTVFlatButtonStyle())
+            .scaleEffect(isStopFocused ? 1.04 : 1.0)
+            .animation(.easeOut(duration: 0.13), value: isStopFocused)
+            .focused($focusedBarButton, equals: .stop)
+        }
+        .padding(.horizontal, 44)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial)
+        .background(Color.black.opacity(0.55))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
+        }
+    }
+
     private var loadingOverlay: some View {
         VStack(spacing: 24) {
             ProgressView()
@@ -148,7 +312,6 @@ private struct HomeTabView: View {
     @ObservedObject private var favoritesStore = TVFavoritesStore.shared
     @ObservedObject private var epgService = TVEPGService.shared
 
-    @State private var playingQueue: PlayableLiveQueue?
     @State private var selectedMovie: DBVODStream?
     @State private var selectedSeries: DBSeries?
 
@@ -254,9 +417,6 @@ private struct HomeTabView: View {
             .padding(.top, 28)
             .padding(.bottom, 64)
         }
-        .fullScreenCover(item: $playingQueue) { session in
-            PlayerView(items: session.items, startIndex: session.startIndex)
-        }
         .fullScreenCover(item: $selectedMovie) { movie in
             NavigationStack {
                 MovieDetailView(playlist: playlist, movie: movie)
@@ -324,7 +484,7 @@ private struct HomeTabView: View {
                                 startLivePlayback(stream: item.stream, in: items.map(\.stream))
                             },
                             onToggleFavorite: {
-                                favoritesStore.toggle(playlistId: playlist.id, streamId: sid, type: "live")
+                                favoritesStore.toggle(playlistId: playlist.id, streamId: sid, type: "live", title: item.stream.name)
                             }
                         )
                         .onAppear {
@@ -339,7 +499,7 @@ private struct HomeTabView: View {
         .focusSection()
     }
 
-    private func startLivePlayback(stream: DBLiveStream, in queueStreams: [DBLiveStream]) {
+    private func startLivePlayback(stream: DBLiveStream, in queueStreams: [DBLiveStream], categoryId: String? = nil) {
         var items: [PlayableItem] = []
         var targetIndex = 0
         for candidate in queueStreams {
@@ -358,7 +518,11 @@ private struct HomeTabView: View {
             items.append(PlayableItem(url: url, title: candidate.name, historyTags: tags, resumeTimeMs: nil))
         }
         guard !items.isEmpty else { return }
-        playingQueue = PlayableLiveQueue(items: items, startIndex: targetIndex)
+        TVPlaybackCoordinator.shared.playLive(
+            items: items,
+            startIndex: targetIndex,
+            categoryId: categoryId ?? stream.categoryId
+        )
     }
 
     @MainActor
@@ -412,7 +576,6 @@ private struct FavoritesTabView: View {
     @ObservedObject private var favoritesStore = TVFavoritesStore.shared
     @ObservedObject private var epgService = TVEPGService.shared
 
-    @State private var playingQueue: PlayableLiveQueue?
     @State private var selectedMovie: DBVODStream?
     @State private var selectedSeries: DBSeries?
 
@@ -550,9 +713,6 @@ private struct FavoritesTabView: View {
             }
         }
         .navigationTitle(L("favorites.title"))
-        .fullScreenCover(item: $playingQueue) { session in
-            PlayerView(items: session.items, startIndex: session.startIndex)
-        }
         .fullScreenCover(item: $selectedMovie) { movie in
             NavigationStack {
                 MovieDetailView(playlist: playlist, movie: movie)
@@ -585,6 +745,10 @@ private struct FavoritesTabView: View {
             items.append(PlayableItem(url: url, title: candidate.name, historyTags: tags, resumeTimeMs: nil))
         }
         guard !items.isEmpty else { return }
-        playingQueue = PlayableLiveQueue(items: items, startIndex: targetIndex)
+        TVPlaybackCoordinator.shared.playLive(
+            items: items,
+            startIndex: targetIndex,
+            categoryId: LiveTVTabView.favoritesCategoryId
+        )
     }
 }

@@ -3,18 +3,82 @@ import GRDB
 import GRDBQuery
 import Combine
 
-// MARK: - Live TV Layout Mode
+// MARK: - Shared Live TV Playback Coordinator (supports background playback under Main Menu)
 
-enum TVLiveLayoutMode: String, CaseIterable, Identifiable {
-    case twoColumnList = "two_column_list"
-    case compactGrid = "compact_grid"
+@MainActor
+final class TVPlaybackCoordinator: ObservableObject {
+    static let shared = TVPlaybackCoordinator()
 
-    var id: String { rawValue }
+    @Published private(set) var liveSession: PlayableLiveQueue?
+    @Published var isFullScreen: Bool = false
+    @Published private(set) var currentStreamId: Int?
+    @Published private(set) var currentTitle: String = ""
+    @Published private(set) var currentLogoURL: URL?
 
-    var localizedTitle: String {
-        switch self {
-        case .twoColumnList: return L("tv.live.layout.two_column")
-        case .compactGrid:   return L("tv.live.layout.compact_grid")
+    func playLive(items: [PlayableItem], startIndex: Int, categoryId: String?) {
+        guard !items.isEmpty else { return }
+        let idx = max(0, min(startIndex, items.count - 1))
+        let targetSid = items[idx].historyTags.flatMap { Int($0.streamId) }
+
+        if liveSession != nil, let targetSid, currentStreamId == targetSid {
+            isFullScreen = true
+            return
+        }
+
+        currentStreamId = targetSid
+        currentTitle = items[idx].title
+        currentLogoURL = items[idx].historyTags?.imageURL.flatMap(URL.init(string:))
+        liveSession = PlayableLiveQueue(items: items, startIndex: idx, categoryId: categoryId)
+        isFullScreen = true
+    }
+
+    func updateNowPlaying(item: PlayableItem) {
+        currentStreamId = item.historyTags.flatMap { Int($0.streamId) }
+        currentTitle = item.title
+        currentLogoURL = item.historyTags?.imageURL.flatMap(URL.init(string:))
+    }
+
+    func minimizeToMenu() {
+        guard liveSession != nil else { return }
+        isFullScreen = false
+    }
+
+    func returnToFullScreen() {
+        guard liveSession != nil else { return }
+        isFullScreen = true
+    }
+
+    func stopLive() {
+        liveSession = nil
+        isFullScreen = false
+        currentStreamId = nil
+        currentTitle = ""
+        currentLogoURL = nil
+    }
+}
+
+// MARK: - Lightweight Floating Toast Feedback (tvOS)
+
+@MainActor
+final class TVToastCenter: ObservableObject {
+    static let shared = TVToastCenter()
+
+    struct Toast: Equatable {
+        let icon: String
+        let message: String
+        let accentPink: Bool
+    }
+
+    @Published private(set) var current: Toast?
+    private var hideTask: Task<Void, Never>?
+
+    func show(icon: String, message: String, accentPink: Bool = false) {
+        hideTask?.cancel()
+        current = Toast(icon: icon, message: message, accentPink: accentPink)
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled else { return }
+            current = nil
         }
     }
 }
@@ -58,7 +122,7 @@ final class TVFavoritesStore: ObservableObject {
         }
     }
 
-    func toggle(playlistId: UUID, streamId: Int, type: String) {
+    func toggle(playlistId: UUID, streamId: Int, type: String, title: String? = nil) {
         let wasFav = isFavorite(streamId: streamId, type: type)
         switch type {
         case "live":
@@ -70,6 +134,14 @@ final class TVFavoritesStore: ObservableObject {
         default:
             return
         }
+
+        let suffix = wasFav ? L("tv.favorites.removed_toast") : L("tv.favorites.added_toast")
+        let toastMessage = (title?.isEmpty == false) ? "\(title!) — \(suffix)" : suffix
+        TVToastCenter.shared.show(
+            icon: wasFav ? "heart.slash" : "heart.fill",
+            message: toastMessage,
+            accentPink: !wasFav
+        )
 
         Task {
             do {

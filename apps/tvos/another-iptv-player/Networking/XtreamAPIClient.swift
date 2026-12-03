@@ -262,17 +262,27 @@ nonisolated private extension String {
     }
 }
 
-nonisolated struct TVEPGProgram: Equatable, Sendable {
+nonisolated struct TVEPGProgram: Identifiable, Hashable, Sendable {
     let title: String
     let description: String?
     let start: Date
     let end: Date
+
+    var id: String { "\(Int(start.timeIntervalSince1970))_\(title)" }
 
     func progress(at now: Date = Date()) -> Double {
         let total = end.timeIntervalSince(start)
         guard total > 0 else { return 0 }
         let elapsed = now.timeIntervalSince(start)
         return min(max(elapsed / total, 0), 1)
+    }
+
+    func remainingMinutes(at now: Date = Date()) -> Int {
+        max(0, Int(ceil(end.timeIntervalSince(now) / 60)))
+    }
+
+    var startTimeText: String {
+        Self.formatTime(start)
     }
 
     var timeRangeText: String {
@@ -289,10 +299,11 @@ nonisolated struct TVEPGProgram: Equatable, Sendable {
 
 nonisolated struct TVEPGSnapshot: Equatable, Sendable {
     let current: TVEPGProgram?
-    let next: TVEPGProgram?
+    let upcoming: [TVEPGProgram]
     let fetchedAt: Date
 
-    var isEmpty: Bool { current == nil && next == nil }
+    var next: TVEPGProgram? { upcoming.first }
+    var isEmpty: Bool { current == nil && upcoming.isEmpty }
 }
 
 /// Persistent per-playlist manual EPG channel overrides (`targetStreamId -> sourceStreamId`).
@@ -520,8 +531,9 @@ final class TVEPGService: ObservableObject {
         let now = Date()
         if let current = snap.current, now > current.end {
             requestIfNeeded(streamId: streamId, force: true)
-            if let next = snap.next, now >= next.start && now <= next.end {
-                return TVEPGSnapshot(current: next, next: nil, fetchedAt: snap.fetchedAt)
+            if let rolledCurrent = snap.upcoming.first(where: { now >= $0.start && now <= $0.end }) {
+                let remaining = snap.upcoming.filter { $0.start > rolledCurrent.start }
+                return TVEPGSnapshot(current: rolledCurrent, upcoming: remaining, fetchedAt: snap.fetchedAt)
             }
         }
         return snap
@@ -606,19 +618,21 @@ final class TVEPGService: ObservableObject {
     nonisolated private static func fetchSnapshot(client: XtreamAPIClient, streamId: Int) async -> TVEPGSnapshot {
         let now = Date()
         do {
-            let listings = try await client.getShortEPG(streamId: streamId, limit: 4)
+            let listings = try await client.getShortEPG(streamId: streamId, limit: 12)
             let programs = listings.compactMap { parseProgram($0) }.sorted { $0.start < $1.start }
             let current = programs.first { $0.start <= now && $0.end > now }
                 ?? programs.first { $0.end > now && $0.start.timeIntervalSince(now) < 300 }
-            let next: TVEPGProgram?
+            let upcoming: [TVEPGProgram]
             if let current {
-                next = programs.first { $0.start >= current.end.addingTimeInterval(-60) && $0.title != current.title }
+                upcoming = programs.filter {
+                    $0.start >= current.end.addingTimeInterval(-60) && $0.title != current.title
+                }
             } else {
-                next = programs.first { $0.start > now }
+                upcoming = programs.filter { $0.start > now }
             }
-            return TVEPGSnapshot(current: current, next: next, fetchedAt: now)
+            return TVEPGSnapshot(current: current, upcoming: upcoming, fetchedAt: now)
         } catch {
-            return TVEPGSnapshot(current: nil, next: nil, fetchedAt: now)
+            return TVEPGSnapshot(current: nil, upcoming: [], fetchedAt: now)
         }
     }
 

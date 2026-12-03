@@ -12,7 +12,6 @@ struct SearchTabView: View {
     @State private var seriesResults: [SeriesWithCategory] = []
     @State private var isSearching: Bool = false
 
-    @State private var playingChannel: PlayableChannel?
     @State private var selectedMovie: DBVODStream?
     @State private var selectedSeries: DBSeries?
 
@@ -83,9 +82,6 @@ struct SearchTabView: View {
         .onDisappear {
             debounceTask?.cancel()
             debounceTask = nil
-        }
-        .fullScreenCover(item: $playingChannel) { channel in
-            PlayerView(url: channel.url, title: channel.title)
         }
         .fullScreenCover(item: $selectedMovie) { movie in
             NavigationStack {
@@ -167,8 +163,32 @@ struct SearchTabView: View {
     }
 
     private func playLive(_ stream: DBLiveStream) {
-        guard let url = XtreamURLBuilder.liveStream(playlist: playlist, stream: stream) else { return }
-        playingChannel = PlayableChannel(url: url, title: stream.name)
+        let categoryList: [DBLiveStream]
+        if let catId = stream.categoryId,
+           let list = contentStore.liveStreamsByCategoryId[catId], !list.isEmpty {
+            categoryList = list.map(\.stream)
+        } else {
+            categoryList = [stream]
+        }
+        var items: [PlayableItem] = []
+        var targetIndex = 0
+        for candidate in categoryList {
+            guard let url = XtreamURLBuilder.liveStream(playlist: playlist, stream: candidate) else { continue }
+            if candidate.streamId == stream.streamId { targetIndex = items.count }
+            let tags = WatchHistoryTags(
+                playlistId: playlist.id,
+                streamId: String(candidate.streamId),
+                type: "live",
+                seriesId: nil,
+                title: candidate.name,
+                secondaryTitle: nil,
+                imageURL: candidate.streamIcon,
+                containerExtension: nil
+            )
+            items.append(PlayableItem(url: url, title: candidate.name, historyTags: tags, resumeTimeMs: nil))
+        }
+        guard !items.isEmpty else { return }
+        TVPlaybackCoordinator.shared.playLive(items: items, startIndex: targetIndex, categoryId: stream.categoryId)
     }
 
     // MARK: - Sections & states
