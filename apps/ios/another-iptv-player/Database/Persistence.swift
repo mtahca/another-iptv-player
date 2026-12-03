@@ -40,7 +40,7 @@ nonisolated extension AppDatabase {
         let appSupportURL = try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
 
         // Use Bundle Identifier for a unique subfolder (crucial on macOS)
-        let bundleID = Bundle.main.bundleIdentifier ?? "com.ogosko.another-iptv-player"
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.mtahca.odinstream"
         let appDirectoryURL = appSupportURL.appendingPathComponent(bundleID, isDirectory: true)
         let directoryURL = appDirectoryURL.appendingPathComponent("Database", isDirectory: true)
 

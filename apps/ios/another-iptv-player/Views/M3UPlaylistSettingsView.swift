@@ -74,8 +74,6 @@ struct M3UPlaylistSettingsView: View {
                 syncRow(L("settings.m3u.refresh_file"), action: .file) {
                     showFileImporter = true
                 }
-
-                TipJarRow()
             }
 
             Section(header: Text(L("download.title"))) {
@@ -226,28 +224,10 @@ struct M3UPlaylistSettingsView: View {
                 }
             }
 
-            SupportSection()
-
             Section(header: Text(L("settings.about.title"))) {
                 LabeledContent(L("settings.about.version")) {
                     Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-")
                         .textSelection(.enabled)
-                }
-                Link(destination: URL(string: "https://github.com/bsogulcan/another-iptv-player")!) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L("settings.about.github.title"))
-                            // The colour, not the hierarchical style: inside a link
-                            // `.secondary` is a faded tint, pale blue on white.
-                            Text(L("settings.about.github.desc"))
-                                .font(.caption)
-                                .foregroundStyle(Color.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "arrow.up.right")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
                 }
             }
         }

@@ -51,9 +51,10 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: $(PRODUCT_NAME)
-        CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "1"
+        CFBundleDisplayName: Odin Stream
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "3"
+        ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         CFBundleLocalizations:
@@ -69,7 +70,8 @@ targets:
           - zh
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.another-iptv-player.tv
+        PRODUCT_BUNDLE_IDENTIFIER: com.mtahca.odinstream
+        DEVELOPMENT_TEAM: WR23Z8D3R9
         PRODUCT_NAME: another-iptv-player
         ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
         SWIFT_OBJC_BRIDGING_HEADER: another-iptv-player/another-iptv-player-Bridging-Header.h
@@ -103,7 +105,6 @@ targets:
           - -luchardet
           - -lxml2
         CODE_SIGN_STYLE: Automatic
-        CODE_SIGN_IDENTITY: "-"
     dependencies:
       - package: GRDB
         product: GRDB

@@ -429,3 +429,10 @@
 "settings.server" = "Server";
 "settings.refresh_content" = "Refresh Content";
 "settings.back_to_playlists" = "Back to Playlists";
+"settings.continue_watching_exclusions.title" = "Exclude from Continue Watching";
+"settings.continue_watching_exclusions.desc" = "Channels, movies, or series in selected categories are never added to or shown in Continue Watching.";
+"settings.continue_watching_exclusions.excluded_section" = "Excluded Categories";
+"settings.continue_watching_exclusions.all_section" = "Other Categories";
+"category.uncategorized" = "Uncategorized";
+"tv.player.channel_list" = "Channel List";
+"tv.player.remote_hint" = "↑ Next Channel  ·  ↓ Previous Channel  ·  ←/→ Channel List  ·  Select Controls";

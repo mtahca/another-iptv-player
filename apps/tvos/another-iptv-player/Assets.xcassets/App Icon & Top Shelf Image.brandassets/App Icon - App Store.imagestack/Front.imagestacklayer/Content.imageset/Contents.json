@@ -1,7 +1,9 @@
 {
   "images" : [
     {
-      "idiom" : "tv"
+      "filename" : "front_1280x768.png",
+      "idiom" : "tv",
+      "scale" : "1x"
     }
   ],
   "info" : {

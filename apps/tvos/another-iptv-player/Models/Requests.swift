@@ -3,6 +3,350 @@ import GRDB
 import GRDBQuery
 import Combine
 
+// MARK: - Continue Watching Category Exclusions
+
+/// Playlist + içerik tipi başına "İzlemeye Devam Et" (watch history) dışına alınan kategori
+/// ID'lerini UserDefaults'ta saklar.
+@MainActor
+final class ContinueWatchingExcludedCategoryStore: ObservableObject {
+    static let shared = ContinueWatchingExcludedCategoryStore()
+
+    nonisolated static let uncategorizedCategoryId = "__uncategorized__"
+    nonisolated static let ungroupedM3ULabel = "Diğer"
+
+    nonisolated struct ExclusionSet: Equatable, Sendable {
+        let live: Set<String>
+        let vod: Set<String>
+        let series: Set<String>
+        let m3u: Set<String>
+
+        static let empty = ExclusionSet(live: [], vod: [], series: [], m3u: [])
+
+        var isEmpty: Bool {
+            live.isEmpty && vod.isEmpty && series.isEmpty && m3u.isEmpty
+        }
+    }
+
+    @Published private(set) var version: Int = 0
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    private static func storageKey(playlistId: UUID, type: String) -> String {
+        "continue_watching_excluded_categories.\(playlistId.uuidString).\(type)"
+    }
+
+    func excludedIds(playlistId: UUID, type: String) -> Set<String> {
+        let arr = defaults.stringArray(forKey: Self.storageKey(playlistId: playlistId, type: type)) ?? []
+        return Set(arr)
+    }
+
+    func exclusionSet(playlistId: UUID) -> ExclusionSet {
+        ExclusionSet(
+            live: excludedIds(playlistId: playlistId, type: "live"),
+            vod: excludedIds(playlistId: playlistId, type: "vod"),
+            series: excludedIds(playlistId: playlistId, type: "series"),
+            m3u: excludedIds(playlistId: playlistId, type: "m3u")
+        )
+    }
+
+    func isExcluded(playlistId: UUID, type: String, categoryId: String) -> Bool {
+        excludedIds(playlistId: playlistId, type: type).contains(categoryId)
+    }
+
+    func setExcluded(_ exclude: Bool, playlistId: UUID, type: String, categoryId: String) {
+        var current = excludedIds(playlistId: playlistId, type: type)
+        let changed: Bool
+        if exclude {
+            changed = current.insert(categoryId).inserted
+        } else {
+            changed = current.remove(categoryId) != nil
+        }
+        guard changed else { return }
+        defaults.set(Array(current), forKey: Self.storageKey(playlistId: playlistId, type: type))
+        version &+= 1
+    }
+
+    func totalExcludedCount(playlistId: UUID, types: [String]) -> Int {
+        types.reduce(0) { $0 + excludedIds(playlistId: playlistId, type: $1).count }
+    }
+
+    func removeAll(playlistId: UUID) {
+        var changed = false
+        for type in ["live", "vod", "series", "m3u"] {
+            let key = Self.storageKey(playlistId: playlistId, type: type)
+            if defaults.object(forKey: key) != nil {
+                defaults.removeObject(forKey: key)
+                changed = true
+            }
+        }
+        if changed { version &+= 1 }
+    }
+}
+
+nonisolated enum ContinueWatchingExclusionResolver {
+    private static func normalizedXtream(_ raw: String?) -> String {
+        guard let raw else { return ContinueWatchingExcludedCategoryStore.uncategorizedCategoryId }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? ContinueWatchingExcludedCategoryStore.uncategorizedCategoryId : trimmed
+    }
+
+    private static func normalizedM3U(_ raw: String?) -> String {
+        guard let raw else { return ContinueWatchingExcludedCategoryStore.ungroupedM3ULabel }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? ContinueWatchingExcludedCategoryStore.ungroupedM3ULabel : trimmed
+    }
+
+    static func isExcluded(
+        playlistId: UUID,
+        type: String,
+        streamId: String,
+        seriesId: String?,
+        exclusions: ContinueWatchingExcludedCategoryStore.ExclusionSet,
+        db: Database
+    ) throws -> Bool {
+        guard !exclusions.isEmpty else { return false }
+
+        switch type {
+        case "live":
+            if !exclusions.live.isEmpty, let sid = Int(streamId) {
+                let row = try Row.fetchOne(
+                    db,
+                    sql: """
+                    SELECT COALESCE(c.id, ?) AS resolvedCategoryId
+                    FROM liveStream s
+                    LEFT JOIN category c
+                      ON c.id = s.categoryId AND c.playlistId = s.playlistId AND c.type = 'live'
+                    WHERE s.playlistId = ? AND s.streamId = ?
+                    LIMIT 1
+                    """,
+                    arguments: [ContinueWatchingExcludedCategoryStore.uncategorizedCategoryId, playlistId, sid]
+                )
+                if let row, exclusions.live.contains(normalizedXtream(row["resolvedCategoryId"])) {
+                    return true
+                }
+            }
+            if !exclusions.m3u.isEmpty {
+                let row = try Row.fetchOne(
+                    db,
+                    sql: "SELECT groupTitle FROM m3uChannel WHERE playlistId = ? AND id = ? LIMIT 1",
+                    arguments: [playlistId, streamId]
+                )
+                if let row, exclusions.m3u.contains(normalizedM3U(row["groupTitle"])) {
+                    return true
+                }
+            }
+            return false
+
+        case "vod":
+            if !exclusions.vod.isEmpty, let sid = Int(streamId) {
+                let row = try Row.fetchOne(
+                    db,
+                    sql: """
+                    SELECT COALESCE(c.id, ?) AS resolvedCategoryId
+                    FROM vodStream s
+                    LEFT JOIN category c
+                      ON c.id = s.categoryId AND c.playlistId = s.playlistId AND c.type = 'vod'
+                    WHERE s.playlistId = ? AND s.streamId = ?
+                    LIMIT 1
+                    """,
+                    arguments: [ContinueWatchingExcludedCategoryStore.uncategorizedCategoryId, playlistId, sid]
+                )
+                if let row, exclusions.vod.contains(normalizedXtream(row["resolvedCategoryId"])) {
+                    return true
+                }
+            }
+            if !exclusions.m3u.isEmpty {
+                let row = try Row.fetchOne(
+                    db,
+                    sql: "SELECT groupTitle FROM m3uChannel WHERE playlistId = ? AND id = ? LIMIT 1",
+                    arguments: [playlistId, streamId]
+                )
+                if let row, exclusions.m3u.contains(normalizedM3U(row["groupTitle"])) {
+                    return true
+                }
+            }
+            return false
+
+        case "series":
+            if !exclusions.series.isEmpty {
+                let key = (seriesId?.isEmpty == false) ? seriesId! : streamId
+                if let sid = Int(key) {
+                    let row = try Row.fetchOne(
+                        db,
+                        sql: """
+                        SELECT COALESCE(c.id, ?) AS resolvedCategoryId
+                        FROM series s
+                        LEFT JOIN category c
+                          ON c.id = s.categoryId AND c.playlistId = s.playlistId AND c.type = 'series'
+                        WHERE s.playlistId = ? AND s.seriesId = ?
+                        LIMIT 1
+                        """,
+                        arguments: [ContinueWatchingExcludedCategoryStore.uncategorizedCategoryId, playlistId, sid]
+                    )
+                    if let row, exclusions.series.contains(normalizedXtream(row["resolvedCategoryId"])) {
+                        return true
+                    }
+                }
+            }
+            return false
+
+        default:
+            return false
+        }
+    }
+
+    static func filter(
+        _ rows: [DBWatchHistory],
+        playlistId: UUID,
+        exclusions: ContinueWatchingExcludedCategoryStore.ExclusionSet,
+        db: Database
+    ) throws -> [DBWatchHistory] {
+        guard !exclusions.isEmpty, !rows.isEmpty else { return rows }
+
+        var liveCategories: [Int: String] = [:]
+        if !exclusions.live.isEmpty {
+            let ids = Set(rows.filter { $0.type == "live" }.compactMap { Int($0.streamId) })
+            if !ids.isEmpty {
+                let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+                var args: [any DatabaseValueConvertible] = [
+                    ContinueWatchingExcludedCategoryStore.uncategorizedCategoryId,
+                    playlistId,
+                ]
+                args.append(contentsOf: ids.map { $0 as any DatabaseValueConvertible })
+                let fetched = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT s.streamId, COALESCE(c.id, ?) AS resolvedCategoryId
+                    FROM liveStream s
+                    LEFT JOIN category c
+                      ON c.id = s.categoryId AND c.playlistId = s.playlistId AND c.type = 'live'
+                    WHERE s.playlistId = ? AND s.streamId IN (\(placeholders))
+                    """,
+                    arguments: StatementArguments(args)
+                )
+                for r in fetched {
+                    if let sid: Int = r["streamId"] {
+                        liveCategories[sid] = normalizedXtream(r["resolvedCategoryId"])
+                    }
+                }
+            }
+        }
+
+        var vodCategories: [Int: String] = [:]
+        if !exclusions.vod.isEmpty {
+            let ids = Set(rows.filter { $0.type == "vod" }.compactMap { Int($0.streamId) })
+            if !ids.isEmpty {
+                let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+                var args: [any DatabaseValueConvertible] = [
+                    ContinueWatchingExcludedCategoryStore.uncategorizedCategoryId,
+                    playlistId,
+                ]
+                args.append(contentsOf: ids.map { $0 as any DatabaseValueConvertible })
+                let fetched = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT s.streamId, COALESCE(c.id, ?) AS resolvedCategoryId
+                    FROM vodStream s
+                    LEFT JOIN category c
+                      ON c.id = s.categoryId AND c.playlistId = s.playlistId AND c.type = 'vod'
+                    WHERE s.playlistId = ? AND s.streamId IN (\(placeholders))
+                    """,
+                    arguments: StatementArguments(args)
+                )
+                for r in fetched {
+                    if let sid: Int = r["streamId"] {
+                        vodCategories[sid] = normalizedXtream(r["resolvedCategoryId"])
+                    }
+                }
+            }
+        }
+
+        var seriesCategories: [Int: String] = [:]
+        if !exclusions.series.isEmpty {
+            let ids = Set(rows.filter { $0.type == "series" }.compactMap { row -> Int? in
+                let key = (row.seriesId?.isEmpty == false) ? row.seriesId! : row.streamId
+                return Int(key)
+            })
+            if !ids.isEmpty {
+                let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+                var args: [any DatabaseValueConvertible] = [
+                    ContinueWatchingExcludedCategoryStore.uncategorizedCategoryId,
+                    playlistId,
+                ]
+                args.append(contentsOf: ids.map { $0 as any DatabaseValueConvertible })
+                let fetched = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT s.seriesId, COALESCE(c.id, ?) AS resolvedCategoryId
+                    FROM series s
+                    LEFT JOIN category c
+                      ON c.id = s.categoryId AND c.playlistId = s.playlistId AND c.type = 'series'
+                    WHERE s.playlistId = ? AND s.seriesId IN (\(placeholders))
+                    """,
+                    arguments: StatementArguments(args)
+                )
+                for r in fetched {
+                    if let sid: Int = r["seriesId"] {
+                        seriesCategories[sid] = normalizedXtream(r["resolvedCategoryId"])
+                    }
+                }
+            }
+        }
+
+        var m3uGroups: [String: String] = [:]
+        if !exclusions.m3u.isEmpty {
+            let ids = Set(rows.filter { $0.type == "live" || $0.type == "vod" }.map(\.streamId))
+            if !ids.isEmpty {
+                let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+                var args: [any DatabaseValueConvertible] = [playlistId]
+                args.append(contentsOf: ids.map { $0 as any DatabaseValueConvertible })
+                let fetched = try Row.fetchAll(
+                    db,
+                    sql: "SELECT id, groupTitle FROM m3uChannel WHERE playlistId = ? AND id IN (\(placeholders))",
+                    arguments: StatementArguments(args)
+                )
+                for r in fetched {
+                    if let cid: String = r["id"] {
+                        m3uGroups[cid] = normalizedM3U(r["groupTitle"])
+                    }
+                }
+            }
+        }
+
+        return rows.filter { row in
+            switch row.type {
+            case "live":
+                if let sid = Int(row.streamId), let cat = liveCategories[sid], exclusions.live.contains(cat) {
+                    return false
+                }
+                if let group = m3uGroups[row.streamId], exclusions.m3u.contains(group) {
+                    return false
+                }
+                return true
+            case "vod":
+                if let sid = Int(row.streamId), let cat = vodCategories[sid], exclusions.vod.contains(cat) {
+                    return false
+                }
+                if let group = m3uGroups[row.streamId], exclusions.m3u.contains(group) {
+                    return false
+                }
+                return true
+            case "series":
+                let key = (row.seriesId?.isEmpty == false) ? row.seriesId! : row.streamId
+                if let sid = Int(key), let cat = seriesCategories[sid], exclusions.series.contains(cat) {
+                    return false
+                }
+                return true
+            default:
+                return true
+            }
+        }
+    }
+}
+
 struct PlaylistRequest: Queryable, Equatable {
     static var defaultValue: [Playlist]? { nil }
 
@@ -25,6 +369,7 @@ struct RecentWatchHistoryRequest: Queryable, Equatable {
     let playlistId: UUID
     var limit: Int = 20
     var type: String? = nil
+    var excludedCategories: ContinueWatchingExcludedCategoryStore.ExclusionSet = .empty
 
     func publisher(in appDatabase: AppDatabase) -> AnyPublisher<[DBWatchHistory], Never> {
         ValueObservation
@@ -33,10 +378,23 @@ struct RecentWatchHistoryRequest: Queryable, Equatable {
                 if let type = type {
                     request = request.filter(Column("type") == type)
                 }
-                return try request
+                if excludedCategories.isEmpty {
+                    return try request
+                        .order(Column("lastWatchedAt").desc)
+                        .limit(limit)
+                        .fetchAll(db)
+                }
+                let candidates = try request
                     .order(Column("lastWatchedAt").desc)
-                    .limit(limit)
+                    .limit(max(limit * 5, 300))
                     .fetchAll(db)
+                let filtered = try ContinueWatchingExclusionResolver.filter(
+                    candidates,
+                    playlistId: playlistId,
+                    exclusions: excludedCategories,
+                    db: db
+                )
+                return Array(filtered.prefix(limit))
             }
             .publisher(in: appDatabase.reader)
             .catch { _ in Just([]) }
@@ -63,14 +421,24 @@ struct RecentSeriesHistoryRequest: Queryable, Equatable {
 
     let playlistId: UUID
     var limit: Int = 15
+    var excludedCategories: ContinueWatchingExcludedCategoryStore.ExclusionSet = .empty
 
     func publisher(in appDatabase: AppDatabase) -> AnyPublisher<[RecentSeriesHistoryEntry], Never> {
         ValueObservation
             .tracking { db -> [RecentSeriesHistoryEntry] in
-                let histories = try DBWatchHistory
+                var histories = try DBWatchHistory
                     .filter(Column("playlistId") == playlistId && Column("type") == "series")
                     .order(Column("lastWatchedAt").desc)
                     .fetchAll(db)
+
+                if !excludedCategories.series.isEmpty {
+                    histories = try ContinueWatchingExclusionResolver.filter(
+                        histories,
+                        playlistId: playlistId,
+                        exclusions: excludedCategories,
+                        db: db
+                    )
+                }
 
                 var seenSeriesIds = Set<String>()
                 var uniqueHistories: [DBWatchHistory] = []

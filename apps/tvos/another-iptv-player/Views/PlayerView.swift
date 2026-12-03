@@ -3,15 +3,18 @@ import UIKit
 import GRDB
 
 private enum PlayerControl: Hashable {
+    case surface
+    case channelList
     case previous
     case next
+    case stats
     case settings
     case scrubber
 }
 
 /// Metadata needed to upsert a `DBWatchHistory` row for the currently playing
-/// item. Attach to each `PlayableItem` so queue items (e.g. series episodes)
-/// carry their own history identity across prev/next navigation.
+/// item. Attach to each `PlayableItem` so queue items (e.g. live channels or
+/// series episodes) carry their own history identity across prev/next navigation.
 struct WatchHistoryTags: Equatable, Hashable {
     let playlistId: UUID
     let streamId: String
@@ -40,10 +43,13 @@ struct PlayerView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var currentIndex: Int
-    @State private var controlsVisible = true
+    @State private var controlsVisible = false
+    @State private var zapperBannerVisible = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var zapperHideTask: Task<Void, Never>?
     @State private var showDebug = false
     @State private var showSettings = false
+    @State private var showChannelList = false
     @State private var hasAppliedTrackPreferences = false
 
     @State private var saveHistoryTimer: Timer?
@@ -68,68 +74,128 @@ struct PlayerView: View {
     }
 
     private var currentItem: PlayableItem { items[currentIndex] }
+    private var isLiveStream: Bool { currentItem.historyTags?.type == "live" }
     private var canGoPrevious: Bool { currentIndex > 0 }
     private var canGoNext: Bool { currentIndex < items.count - 1 }
     private var hasMultipleItems: Bool { items.count > 1 }
 
     private let autoHideSeconds: UInt64 = 5
-
-    /// Seconds to seek per directional button press / swipe on the scrubber.
-    /// Previously the touchpad pan mapped to full duration (1600pt span),
-    /// which felt far too fast. Discrete 10s steps feel controllable.
+    private let zapperHideSeconds: UInt64 = 3
     private let seekStepSeconds: TimeInterval = 10
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            MPVVideoSurfaceView(player: player)
-                .ignoresSafeArea()
+            MPVVideoSurfaceView(
+                player: player,
+                streamFPS: player.streamFPS,
+                videoWidth: player.videoWidth,
+                videoHeight: player.videoHeight
+            )
+            .ignoresSafeArea()
+
+            // Fullscreen Siri Remote focus receiver (clickpad + touch surface swipes).
+            // Active whenever controls, channel drawer, and settings are hidden so
+            // Up/Down live channel zapping works instantly with zero focus interference.
+            if !controlsVisible && !showChannelList && !showSettings {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .focusable(true)
+                    .focused($focusedControl, equals: .surface)
+                    .onMoveCommand { direction in
+                        handleFullscreenMove(direction)
+                    }
+                    .onTapGesture {
+                        handleFullscreenSelect()
+                    }
+            }
 
             if let error = player.errorMessage {
                 errorOverlay(error)
             }
 
-            controlsOverlay
-                .opacity(controlsVisible ? 1 : 0)
-                .animation(.easeInOut(duration: 0.25), value: controlsVisible)
+            // Lightweight live channel zapper HUD (doesn't steal focus while zapping)
+            if isLiveStream && zapperBannerVisible && !controlsVisible && !showChannelList {
+                liveZapperBanner
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .allowsHitTesting(false)
+            }
+
+            if controlsVisible && !showChannelList {
+                controlsOverlay
+                    .transition(.opacity)
+            }
+
+            if showChannelList {
+                LiveChannelDrawer(
+                    items: items,
+                    currentIndex: currentIndex,
+                    onSelect: { idx in
+                        showChannelList = false
+                        if idx != currentIndex {
+                            load(index: idx, showFullControls: false)
+                        } else {
+                            restoreFullscreenFocus()
+                        }
+                    },
+                    onClose: {
+                        showChannelList = false
+                        restoreFullscreenFocus()
+                    }
+                )
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
         }
+        .animation(.easeInOut(duration: 0.22), value: controlsVisible)
+        .animation(.easeInOut(duration: 0.22), value: zapperBannerVisible)
+        .animation(.easeInOut(duration: 0.22), value: showChannelList)
         .fullScreenCover(isPresented: $showSettings, onDismiss: {
-            focusedControl = .settings
-            presentControls()
+            if controlsVisible {
+                focusedControl = .settings
+                presentControls()
+            } else {
+                restoreFullscreenFocus()
+            }
         }) {
             SettingsPanel(
                 player: player,
+                showDebug: $showDebug,
                 onClose: { showSettings = false }
             )
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             player.load(currentItem.url, startAt: resumeStartSeconds(for: currentItem))
-            presentControls()
             startSaveHistoryTimer()
-            DispatchQueue.main.async { focusedControl = .scrubber }
+            if isLiveStream {
+                controlsVisible = false
+                showZapperBanner()
+                restoreFullscreenFocus()
+            } else {
+                presentControls()
+            }
         }
         .onDisappear {
             hideTask?.cancel()
+            zapperHideTask?.cancel()
             saveHistoryTimer?.invalidate()
             saveHistoryTimer = nil
-            // Final flush so the last few seconds aren't lost when the user dismisses.
             saveWatchHistory()
             UIApplication.shared.isIdleTimerDisabled = false
-            // MPVPlayer is disposed via its deinit after the StateObject releases;
-            // MPVVideoSurfaceView.dismantleUIView stops the display link first so
-            // no render tick can race with the teardown.
         }
         .onPlayPauseCommand {
             player.togglePause()
             presentControls()
         }
         .onExitCommand {
-            if controlsVisible {
-                // First Menu press hides controls; second dismisses the player.
+            if showChannelList {
+                showChannelList = false
+                restoreFullscreenFocus()
+            } else if controlsVisible {
                 withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = false }
                 hideTask?.cancel()
+                restoreFullscreenFocus()
             } else {
                 dismiss()
             }
@@ -138,12 +204,14 @@ struct PlayerView: View {
             if paused {
                 hideTask?.cancel()
                 withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
-            } else {
-                presentControls()
+            } else if controlsVisible {
+                scheduleAutoHide()
             }
         }
-        .onChange(of: focusedControl) { _, _ in
-            presentControls()
+        .onChange(of: focusedControl) { _, newValue in
+            if controlsVisible && newValue != nil && newValue != .surface {
+                scheduleAutoHide()
+            }
         }
         .onChange(of: player.audioTracks) { _, _ in
             applyTrackPreferencesIfNeeded()
@@ -153,12 +221,72 @@ struct PlayerView: View {
         }
     }
 
+    // MARK: - Siri Remote (Touchpad + Clickpad) Fullscreen Handling
+
+    private func handleFullscreenMove(_ direction: MoveCommandDirection) {
+        if isLiveStream {
+            switch direction {
+            case .up:
+                // Channel + (Sonraki kanal)
+                if canGoNext {
+                    playNext(showFullControls: false)
+                } else {
+                    showZapperBanner()
+                }
+            case .down:
+                // Channel - (Önceki kanal)
+                if canGoPrevious {
+                    playPrevious(showFullControls: false)
+                } else {
+                    showZapperBanner()
+                }
+            case .left, .right:
+                // Open channel list drawer if we have a channel queue; otherwise show controls.
+                if hasMultipleItems {
+                    zapperHideTask?.cancel()
+                    zapperBannerVisible = false
+                    showChannelList = true
+                } else {
+                    presentControls()
+                }
+            @unknown default:
+                break
+            }
+        } else {
+            switch direction {
+            case .left:
+                stepSeek(-seekStepSeconds)
+            case .right:
+                stepSeek(+seekStepSeconds)
+            case .up, .down:
+                presentControls()
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    private func handleFullscreenSelect() {
+        if isLiveStream {
+            presentControls()
+        } else {
+            player.togglePause()
+            presentControls()
+        }
+    }
+
+    private func restoreFullscreenFocus() {
+        DispatchQueue.main.async {
+            if !controlsVisible && !showChannelList && !showSettings {
+                focusedControl = .surface
+            }
+        }
+    }
+
     // MARK: - Track preferences
 
     private func applyTrackPreferencesIfNeeded() {
         guard !hasAppliedTrackPreferences else { return }
-        // Wait until mpv has published at least one track list. Files with no
-        // subtitles still publish `audioTracks` once the demuxer opens.
         guard !player.audioTracks.isEmpty || !player.subtitleTracks.isEmpty else { return }
         hasAppliedTrackPreferences = true
 
@@ -181,32 +309,29 @@ struct PlayerView: View {
 
     // MARK: - Queue navigation
 
-    private func playPrevious() {
+    private func playPrevious(showFullControls: Bool = true) {
         guard canGoPrevious else { return }
-        load(index: currentIndex - 1)
+        load(index: currentIndex - 1, showFullControls: showFullControls)
     }
 
-    private func playNext() {
+    private func playNext(showFullControls: Bool = true) {
         guard canGoNext else { return }
-        load(index: currentIndex + 1)
+        load(index: currentIndex + 1, showFullControls: showFullControls)
     }
 
-    private func load(index: Int) {
-        // Flush the outgoing item's history before we lose access to its
-        // position. `currentIndex` still points to the old item here.
+    private func load(index: Int, showFullControls: Bool) {
         saveWatchHistory()
-
         currentIndex = index
-        // New file → fresh track list arrives from mpv. Let the preference
-        // auto-apply run again for this episode.
         hasAppliedTrackPreferences = false
         player.load(currentItem.url, startAt: resumeStartSeconds(for: currentItem))
-        presentControls()
+        if showFullControls {
+            presentControls()
+        } else {
+            showZapperBanner()
+            restoreFullscreenFocus()
+        }
     }
 
-    /// Converts the item's saved `resumeTimeMs` into the seconds value mpv
-    /// wants for `loadfile start=<sec>`. Live streams and short-progress items
-    /// start from zero.
     private func resumeStartSeconds(for item: PlayableItem) -> TimeInterval {
         guard let resumeMs = item.resumeTimeMs, resumeMs > 5000 else { return 0 }
         guard item.historyTags?.type != "live" else { return 0 }
@@ -215,8 +340,6 @@ struct PlayerView: View {
 
     // MARK: - Watch history
 
-    /// Starts/restarts the periodic save so we capture resume positions even
-    /// when the user never actively dismisses (e.g. crash, force-quit).
     private func startSaveHistoryTimer() {
         saveHistoryTimer?.invalidate()
         saveHistoryTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
@@ -230,17 +353,16 @@ struct PlayerView: View {
         saveWatchHistory()
     }
 
-    /// Upsert the row for the currently-playing item. No-op if the item has
-    /// no `historyTags` (e.g. the url-only initializer) or if duration isn't
-    /// known yet for non-live types (avoids storing bogus progress).
     private func saveWatchHistory() {
         guard let tags = currentItem.historyTags else { return }
         let currentMs = Int(player.position * 1000)
         let durationMs = Int(player.duration * 1000)
         let isLive = tags.type == "live"
-        // VOD/series need a real duration to express progress. Live has no
-        // duration but we still want it in the list — record with durationMs=0.
         if !isLive && durationMs <= 0 { return }
+
+        let exclusions = ContinueWatchingExcludedCategoryStore.shared.exclusionSet(
+            playlistId: tags.playlistId
+        )
 
         let history = DBWatchHistory(
             id: "\(tags.playlistId)_\(tags.type)_\(tags.streamId)",
@@ -259,7 +381,20 @@ struct PlayerView: View {
 
         Task {
             do {
-                try await AppDatabase.shared.write { db in try history.save(db) }
+                try await AppDatabase.shared.write { db in
+                    if !exclusions.isEmpty,
+                       try ContinueWatchingExclusionResolver.isExcluded(
+                        playlistId: tags.playlistId,
+                        type: tags.type,
+                        streamId: tags.streamId,
+                        seriesId: tags.seriesId,
+                        exclusions: exclusions,
+                        db: db
+                       ) {
+                        return
+                    }
+                    try history.save(db)
+                }
             } catch {
                 print("[WatchHistory] save failed: \(error)")
             }
@@ -280,7 +415,83 @@ struct PlayerView: View {
         presentControls()
     }
 
+    // MARK: - Quality badge
+
+    private var streamQualityLabel: String? {
+        guard player.videoHeight > 0 else { return nil }
+        let res: String
+        if player.videoHeight >= 2000 || player.videoWidth >= 3800 {
+            res = "4K"
+        } else if player.videoHeight >= 1000 {
+            res = "1080p"
+        } else if player.videoHeight >= 700 {
+            res = "720p"
+        } else {
+            res = "\(player.videoHeight)p"
+        }
+        var parts = [res]
+        if player.streamFPS >= 23 {
+            let roundedFPS = Int(player.streamFPS.rounded())
+            parts.append("\(roundedFPS) fps")
+        }
+        if player.isHDR {
+            parts.append("HDR")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     // MARK: - Overlays
+
+    private var liveZapperBanner: some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        Text("CANLI")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Color.red, in: Capsule())
+
+                        if hasMultipleItems {
+                            Text("\(currentIndex + 1) / \(items.count)")
+                                .font(.callout.monospacedDigit().weight(.medium))
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+
+                        if let quality = streamQualityLabel {
+                            Text(quality)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(.white.opacity(0.18), in: Capsule())
+                        }
+                    }
+
+                    Text(currentItem.title)
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    if hasMultipleItems {
+                        Text(L("tv.player.remote_hint"))
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 44)
+            .padding(.vertical, 26)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .padding(.horizontal, 80)
+            .padding(.bottom, 54)
+        }
+    }
 
     private func errorOverlay(_ error: String) -> some View {
         VStack(spacing: 16) {
@@ -298,14 +509,32 @@ struct PlayerView: View {
     private var controlsOverlay: some View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 18) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(player.mediaTitle.isEmpty ? currentItem.title : player.mediaTitle)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(currentItem.title.isEmpty ? player.mediaTitle : currentItem.title)
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(.white)
-                    if hasMultipleItems {
-                        Text("\(currentIndex + 1) / \(items.count)")
-                            .font(.callout)
-                            .foregroundStyle(.white.opacity(0.6))
+                    HStack(spacing: 12) {
+                        if isLiveStream {
+                            Text("CANLI")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.red, in: Capsule())
+                        }
+                        if hasMultipleItems {
+                            Text("\(currentIndex + 1) / \(items.count)")
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+                        if let quality = streamQualityLabel {
+                            Text(quality)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.white.opacity(0.18), in: Capsule())
+                        }
                     }
                     if player.isPaused {
                         Label("Duraklatıldı", systemImage: "pause.fill")
@@ -317,20 +546,41 @@ struct PlayerView: View {
                 if showDebug {
                     debugPanel
                 }
+                if isLiveStream && hasMultipleItems {
+                    circleIconButton(
+                        systemName: "list.bullet",
+                        isEnabled: true,
+                        focusTag: .channelList,
+                        action: {
+                            hideTask?.cancel()
+                            controlsVisible = false
+                            showChannelList = true
+                        }
+                    )
+                }
                 if hasMultipleItems {
                     circleIconButton(
                         systemName: "backward.end.fill",
                         isEnabled: canGoPrevious,
                         focusTag: .previous,
-                        action: playPrevious
+                        action: { playPrevious(showFullControls: true) }
                     )
                     circleIconButton(
                         systemName: "forward.end.fill",
                         isEnabled: canGoNext,
                         focusTag: .next,
-                        action: playNext
+                        action: { playNext(showFullControls: true) }
                     )
                 }
+                circleIconButton(
+                    systemName: "info.circle",
+                    isEnabled: true,
+                    focusTag: .stats,
+                    action: {
+                        showDebug.toggle()
+                        scheduleAutoHide()
+                    }
+                )
                 circleIconButton(
                     systemName: "gearshape.fill",
                     isEnabled: true,
@@ -346,9 +596,15 @@ struct PlayerView: View {
 
             Spacer()
 
-            scrubberControl
-                .padding(.horizontal, 80)
-                .padding(.bottom, 60)
+            if isLiveStream {
+                liveBottomBar
+                    .padding(.horizontal, 80)
+                    .padding(.bottom, 54)
+            } else {
+                scrubberControl
+                    .padding(.horizontal, 80)
+                    .padding(.bottom, 60)
+            }
         }
         .background(
             LinearGradient(
@@ -361,6 +617,45 @@ struct PlayerView: View {
         )
     }
 
+    private var liveBottomBar: some View {
+        HStack {
+            if hasMultipleItems {
+                Text(L("tv.player.remote_hint"))
+                    .font(.callout)
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+            Spacer()
+        }
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
+        .focusable(true)
+        .focused($focusedControl, equals: .scrubber)
+        .onMoveCommand { direction in
+            switch direction {
+            case .left:
+                if hasMultipleItems {
+                    hideTask?.cancel()
+                    controlsVisible = false
+                    showChannelList = true
+                }
+            case .right:
+                if hasMultipleItems {
+                    hideTask?.cancel()
+                    controlsVisible = false
+                    showChannelList = true
+                }
+            case .down:
+                if canGoPrevious { playPrevious(showFullControls: false) }
+            default:
+                break
+            }
+        }
+        .onTapGesture {
+            player.togglePause()
+            presentControls()
+        }
+    }
+
     private func circleIconButton(
         systemName: String,
         isEnabled: Bool,
@@ -369,8 +664,8 @@ struct PlayerView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 34, weight: .semibold))
-                .padding(22)
+                .font(.system(size: 32, weight: .semibold))
+                .padding(20)
         }
         .buttonStyle(.plain)
         .background(.black.opacity(0.35), in: Circle())
@@ -437,10 +732,32 @@ struct PlayerView: View {
     // MARK: - Controls visibility
 
     private func presentControls() {
+        zapperHideTask?.cancel()
+        zapperBannerVisible = false
         withAnimation(.easeInOut(duration: 0.2)) {
             controlsVisible = true
         }
+        DispatchQueue.main.async {
+            if focusedControl == nil || focusedControl == .surface {
+                focusedControl = isLiveStream && hasMultipleItems ? .channelList : .scrubber
+            }
+        }
         scheduleAutoHide()
+    }
+
+    private func showZapperBanner() {
+        zapperHideTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            zapperBannerVisible = true
+        }
+        let delay = zapperHideSeconds
+        zapperHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                zapperBannerVisible = false
+            }
+        }
     }
 
     private func scheduleAutoHide() {
@@ -449,10 +766,11 @@ struct PlayerView: View {
         hideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
             guard !Task.isCancelled else { return }
-            guard !player.isPaused, !showSettings else { return }
+            guard !player.isPaused, !showSettings, !showChannelList else { return }
             withAnimation(.easeInOut(duration: 0.25)) {
                 controlsVisible = false
             }
+            restoreFullscreenFocus()
         }
     }
 
@@ -467,6 +785,7 @@ struct PlayerView: View {
             debugRow("Codec",     player.videoCodec.isEmpty ? "—" : player.videoCodec)
             debugRow("HW decode", player.hwdecCurrent.isEmpty ? "sw" : player.hwdecCurrent)
             debugRow("Resolution", player.videoWidth > 0 ? "\(player.videoWidth)×\(player.videoHeight)" : "—")
+            debugRow("HDR", player.isHDR ? "Yes (tone-mapped)" : "SDR")
         }
         .font(.system(size: 22, weight: .medium, design: .monospaced))
         .foregroundStyle(.white)
@@ -491,13 +810,105 @@ struct PlayerView: View {
     }
 }
 
+// MARK: - In-Player Live Channel Drawer (Siri Remote Touchpad + Clickpad)
+
+private struct LiveChannelDrawer: View {
+    let items: [PlayableItem]
+    let currentIndex: Int
+    let onSelect: (Int) -> Void
+    let onClose: () -> Void
+
+    @FocusState private var focusedIndex: Int?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Spacer()
+
+            VStack(alignment: .leading, spacing: 20) {
+                HStack {
+                    Text(L("tv.player.channel_list"))
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Text("\(currentIndex + 1) / \(items.count)")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .padding(.horizontal, 28)
+                .padding(.top, 36)
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                                let isCurrent = idx == currentIndex
+                                Button {
+                                    onSelect(idx)
+                                } label: {
+                                    HStack(spacing: 14) {
+                                        Text("\(idx + 1)")
+                                            .font(.callout.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(isCurrent ? Color.accentColor : .white.opacity(0.55))
+                                            .frame(width: 52, alignment: .trailing)
+
+                                        Text(item.title)
+                                            .font(.headline)
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+
+                                        Spacer()
+
+                                        if isCurrent {
+                                            Image(systemName: "waveform")
+                                                .font(.callout.weight(.bold))
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 14)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(
+                                            focusedIndex == idx
+                                                ? Color.white.opacity(0.24)
+                                                : (isCurrent ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.06))
+                                        )
+                                )
+                                .id(idx)
+                                .focused($focusedIndex, equals: idx)
+                            }
+                        }
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 40)
+                    }
+                    .onAppear {
+                        DispatchQueue.main.async {
+                            focusedIndex = currentIndex
+                            proxy.scrollTo(currentIndex, anchor: .center)
+                        }
+                    }
+                }
+            }
+            .frame(width: 620)
+            .background(.ultraThinMaterial)
+            .background(Color.black.opacity(0.72))
+            .ignoresSafeArea()
+        }
+        .onExitCommand { onClose() }
+    }
+}
+
 // MARK: - Settings panel
 
 private struct SettingsPanel: View {
     @ObservedObject var player: MPVPlayer
+    @Binding var showDebug: Bool
     var onClose: () -> Void
 
-    private enum FocusTarget: Hashable { case close, video, audio, subtitle }
+    private enum FocusTarget: Hashable { case close, debug, video, audio, subtitle }
     @FocusState private var focused: FocusTarget?
 
     var body: some View {
@@ -510,6 +921,18 @@ private struct SettingsPanel: View {
                         .font(.largeTitle.bold())
                         .foregroundStyle(.white)
                     Spacer()
+                    Button {
+                        showDebug.toggle()
+                    } label: {
+                        Label(
+                            showDebug ? "4K / FPS İstatistikleri: Açık" : "4K / FPS İstatistikleri: Kapalı",
+                            systemImage: "speedometer"
+                        )
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                    }
+                    .focused($focused, equals: .debug)
+
                     Button(action: onClose) {
                         Label("Kapat", systemImage: "xmark")
                             .padding(.horizontal, 18)
@@ -601,8 +1024,6 @@ private struct SettingsPanel: View {
         }
     }
 
-    /// Applies the selection and persists it so future episodes default to the
-    /// same language.
     private func selectTrack(kind: MPVTrack.Kind, track: MPVTrack?) {
         player.selectTrack(kind: kind, id: track?.id ?? 0)
         switch kind {
@@ -637,12 +1058,21 @@ private struct SettingsPanel: View {
 
 struct MPVVideoSurfaceView: UIViewRepresentable {
     let player: MPVPlayer
+    let streamFPS: Double
+    let videoWidth: Int
+    let videoHeight: Int
 
     func makeUIView(context: Context) -> MPVVideoView {
         MPVVideoView(player: player)
     }
 
-    func updateUIView(_ uiView: MPVVideoView, context: Context) {}
+    func updateUIView(_ uiView: MPVVideoView, context: Context) {
+        uiView.updateDisplayCriteria(
+            refreshRate: streamFPS,
+            width: videoWidth,
+            height: videoHeight
+        )
+    }
 
     /// Runs synchronously when SwiftUI removes the view from the hierarchy.
     /// Must invalidate the display link *before* the MPVPlayer disposes its

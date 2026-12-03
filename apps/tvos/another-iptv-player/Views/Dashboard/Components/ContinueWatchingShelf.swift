@@ -13,6 +13,7 @@ struct ContinueWatchingShelf: View {
     let onPlay: (DBWatchHistory) -> Void
 
     @Query<RecentWatchHistoryRequest> private var historyItems: [DBWatchHistory]
+    @ObservedObject private var excludedStore = ContinueWatchingExcludedCategoryStore.shared
 
     private let cardWidth: CGFloat = 360
 
@@ -20,34 +21,45 @@ struct ContinueWatchingShelf: View {
         self.playlist = playlist
         self.typeFilter = typeFilter
         self.onPlay = onPlay
+        let exclusions = ContinueWatchingExcludedCategoryStore.shared.exclusionSet(playlistId: playlist.id)
         _historyItems = Query(
-            RecentWatchHistoryRequest(playlistId: playlist.id, limit: 15, type: typeFilter),
+            RecentWatchHistoryRequest(
+                playlistId: playlist.id,
+                limit: 15,
+                type: typeFilter,
+                excludedCategories: exclusions
+            ),
             in: \.appDatabase
         )
     }
 
     var body: some View {
-        if !historyItems.isEmpty {
-            VStack(alignment: .leading, spacing: 20) {
-                Text(L("continue_watching.title"))
-                    .font(.title2.weight(.semibold))
-                    .padding(.horizontal, 60)
+        Group {
+            if !historyItems.isEmpty {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(L("continue_watching.title"))
+                        .font(.title2.weight(.semibold))
+                        .padding(.horizontal, 60)
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 32) {
-                        ForEach(historyItems) { item in
-                            HistoryCard(item: item, width: cardWidth) {
-                                onPlay(item)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: 32) {
+                            ForEach(historyItems) { item in
+                                HistoryCard(item: item, width: cardWidth) {
+                                    onPlay(item)
+                                }
+                                .frame(width: cardWidth)
                             }
-                            .frame(width: cardWidth)
                         }
+                        .padding(.horizontal, 60)
+                        .padding(.vertical, 16)
                     }
-                    .padding(.horizontal, 60)
-                    .padding(.vertical, 16)
                 }
+                .padding(.vertical, 12)
+                .focusSection()
             }
-            .padding(.vertical, 12)
-            .focusSection()
+        }
+        .onChange(of: excludedStore.version) { _, _ in
+            $historyItems.excludedCategories.wrappedValue = excludedStore.exclusionSet(playlistId: playlist.id)
         }
     }
 }
@@ -154,40 +166,51 @@ struct ContinueWatchingSeriesShelf: View {
     let onTap: (RecentSeriesHistoryEntry) -> Void
 
     @Query<RecentSeriesHistoryRequest> private var entries: [RecentSeriesHistoryEntry]
+    @ObservedObject private var excludedStore = ContinueWatchingExcludedCategoryStore.shared
 
     private let cardWidth: CGFloat = 260
 
     init(playlist: Playlist, onTap: @escaping (RecentSeriesHistoryEntry) -> Void) {
         self.playlist = playlist
         self.onTap = onTap
+        let exclusions = ContinueWatchingExcludedCategoryStore.shared.exclusionSet(playlistId: playlist.id)
         _entries = Query(
-            RecentSeriesHistoryRequest(playlistId: playlist.id, limit: 15),
+            RecentSeriesHistoryRequest(
+                playlistId: playlist.id,
+                limit: 15,
+                excludedCategories: exclusions
+            ),
             in: \.appDatabase
         )
     }
 
     var body: some View {
-        if !entries.isEmpty {
-            VStack(alignment: .leading, spacing: 20) {
-                Text(L("continue_watching.title"))
-                    .font(.title2.weight(.semibold))
-                    .padding(.horizontal, 60)
+        Group {
+            if !entries.isEmpty {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(L("continue_watching.title"))
+                        .font(.title2.weight(.semibold))
+                        .padding(.horizontal, 60)
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 32) {
-                        ForEach(entries) { entry in
-                            SeriesHistoryCard(entry: entry, width: cardWidth) {
-                                onTap(entry)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: 32) {
+                            ForEach(entries) { entry in
+                                SeriesHistoryCard(entry: entry, width: cardWidth) {
+                                    onTap(entry)
+                                }
+                                .frame(width: cardWidth)
                             }
-                            .frame(width: cardWidth)
                         }
+                        .padding(.horizontal, 60)
+                        .padding(.vertical, 16)
                     }
-                    .padding(.horizontal, 60)
-                    .padding(.vertical, 16)
                 }
+                .padding(.vertical, 12)
+                .focusSection()
             }
-            .padding(.vertical, 12)
-            .focusSection()
+        }
+        .onChange(of: excludedStore.version) { _, _ in
+            $entries.excludedCategories.wrappedValue = excludedStore.exclusionSet(playlistId: playlist.id)
         }
     }
 }

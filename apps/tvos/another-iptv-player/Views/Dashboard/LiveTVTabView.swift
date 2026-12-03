@@ -4,7 +4,7 @@ import GRDB
 struct LiveTVTabView: View {
     let playlist: Playlist
     @EnvironmentObject private var contentStore: PlaylistContentStore
-    @State private var playingChannel: PlayableChannel?
+    @State private var playingQueue: PlayableLiveQueue?
 
     var body: some View {
         CategoryListView(
@@ -30,14 +30,13 @@ struct LiveTVTabView: View {
             }
         }
         .navigationTitle(L("dashboard.live"))
-        .fullScreenCover(item: $playingChannel) { channel in
-            PlayerView(url: channel.url, title: channel.title,
-                       historyTags: channel.tags, resumeTimeMs: nil)
+        .fullScreenCover(item: $playingQueue) { session in
+            PlayerView(items: session.items, startIndex: session.startIndex)
         }
     }
 
-    private func startPlayback(stream: DBLiveStream) {
-        guard let url = XtreamURLBuilder.liveStream(playlist: playlist, stream: stream) else { return }
+    private func buildPlayableItem(for stream: DBLiveStream) -> PlayableItem? {
+        guard let url = XtreamURLBuilder.liveStream(playlist: playlist, stream: stream) else { return nil }
         let tags = WatchHistoryTags(
             playlistId: playlist.id,
             streamId: String(stream.streamId),
@@ -48,7 +47,40 @@ struct LiveTVTabView: View {
             imageURL: stream.streamIcon,
             containerExtension: nil
         )
-        playingChannel = PlayableChannel(url: url, title: stream.name, tags: tags)
+        return PlayableItem(url: url, title: stream.name, historyTags: tags, resumeTimeMs: nil)
+    }
+
+    private func startPlayback(stream: DBLiveStream) {
+        // Build the full category channel queue so Siri Remote Up/Down zapping and
+        // the in-player channel drawer work seamlessly across the active category.
+        let categoryStreams: [DBLiveStream]
+        if let catId = stream.categoryId,
+           let list = contentStore.liveStreamsByCategoryId[catId],
+           !list.isEmpty {
+            categoryStreams = list.map(\.stream)
+        } else if let fallback = contentStore.liveStreamsByCategoryId.values
+            .first(where: { $0.contains(where: { $0.stream.streamId == stream.streamId }) }) {
+            categoryStreams = fallback.map(\.stream)
+        } else {
+            categoryStreams = [stream]
+        }
+
+        var items: [PlayableItem] = []
+        var targetIndex = 0
+        for candidate in categoryStreams {
+            guard let playable = buildPlayableItem(for: candidate) else { continue }
+            if candidate.streamId == stream.streamId {
+                targetIndex = items.count
+            }
+            items.append(playable)
+        }
+
+        if items.isEmpty, let single = buildPlayableItem(for: stream) {
+            items = [single]
+            targetIndex = 0
+        }
+        guard !items.isEmpty else { return }
+        playingQueue = PlayableLiveQueue(items: items, startIndex: targetIndex)
     }
 
     @MainActor
@@ -73,6 +105,12 @@ struct LiveTVTabView: View {
             print("[LiveTab] resumeFromHistory failed: \(error)")
         }
     }
+}
+
+struct PlayableLiveQueue: Identifiable {
+    let id = UUID()
+    let items: [PlayableItem]
+    let startIndex: Int
 }
 
 struct PlayableChannel: Identifiable {

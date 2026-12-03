@@ -71,6 +71,7 @@ public final class MPVPlayer: ObservableObject {
     @Published public private(set) var hwdecCurrent: String = ""
     @Published public private(set) var videoWidth: Int = 0
     @Published public private(set) var videoHeight: Int = 0
+    @Published public private(set) var isHDR: Bool = false
     @Published public private(set) var videoTracks: [MPVTrack] = []
     @Published public private(set) var audioTracks: [MPVTrack] = []
     @Published public private(set) var subtitleTracks: [MPVTrack] = []
@@ -111,6 +112,13 @@ public final class MPVPlayer: ObservableObject {
     /// race with `duration` being published.
     public func load(_ url: URL, startAt seconds: TimeInterval = 0) {
         NSLog("MPVPlayer: loading %@ startAt=%f", url.absoluteString, seconds)
+        DispatchQueue.main.async { [weak self] in
+            self?.errorMessage = nil
+            self?.streamFPS = 0
+            self?.videoWidth = 0
+            self?.videoHeight = 0
+            self?.isHDR = false
+        }
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isDisposed else { return }
             // mpv 0.36 loadfile syntax: <url> [<flags> [<options>]].
@@ -234,11 +242,18 @@ public final class MPVPlayer: ObservableObject {
         _ = mpv_set_option_string(handle, "idle", "yes")
         _ = mpv_set_option_string(handle, "audio-display", "no")
         _ = mpv_set_option_string(handle, "cache", "yes")
+        _ = mpv_set_option_string(handle, "demuxer-max-bytes", "128MiB")
+        _ = mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
         _ = mpv_set_option_string(handle, "network-timeout", "14")
         _ = mpv_set_option_string(handle, "video-sync", "audio")
+        _ = mpv_set_option_string(handle, "framedrop", "vo")
         _ = mpv_set_option_string(handle, "interpolation", "no")
         _ = mpv_set_option_string(handle, "scale", "bilinear")
         _ = mpv_set_option_string(handle, "dscale", "bilinear")
+        _ = mpv_set_option_string(handle, "cscale", "bilinear")
+        _ = mpv_set_option_string(handle, "vd-lavc-threads", "0")
+        _ = mpv_set_option_string(handle, "tone-mapping", "hable")
+        _ = mpv_set_option_string(handle, "hdr-compute-peak", "no")
         _ = mpv_set_option_string(handle, "hwdec-codecs", "all")
         // We render our own controls + scrubber overlay. Silence mpv's built-in
         // OSD entirely so the seek/pause text doesn't flash on top of ours.
@@ -327,6 +342,7 @@ public final class MPVPlayer: ObservableObject {
             (14, "vid", MPV_FORMAT_INT64),
             (15, "aid", MPV_FORMAT_INT64),
             (16, "sid", MPV_FORMAT_INT64),
+            (17, "video-params/gamma", MPV_FORMAT_STRING),
         ]
         for (rid, name, fmt) in props {
             _ = mpv_observe_property(handle, rid, name, fmt)
@@ -444,6 +460,10 @@ public final class MPVPlayer: ObservableObject {
             var v: Int64 = 0
             _ = mpv_get_property(handle, "sid", MPV_FORMAT_INT64, &v)
             DispatchQueue.main.async { [weak self] in self?.selectedSubtitleTrackID = v }
+        case 17:
+            let gamma = fetchString(handle, "video-params/gamma").lowercased()
+            let hdr = gamma == "pq" || gamma == "hlg" || gamma == "st2084"
+            DispatchQueue.main.async { [weak self] in self?.isHDR = hdr }
         default:
             break
         }
