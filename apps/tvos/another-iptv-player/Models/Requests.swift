@@ -3,6 +3,99 @@ import GRDB
 import GRDBQuery
 import Combine
 
+// MARK: - Live TV Layout Mode
+
+enum TVLiveLayoutMode: String, CaseIterable, Identifiable {
+    case twoColumnList = "two_column_list"
+    case compactGrid = "compact_grid"
+
+    var id: String { rawValue }
+
+    var localizedTitle: String {
+        switch self {
+        case .twoColumnList: return L("tv.live.layout.two_column")
+        case .compactGrid:   return L("tv.live.layout.compact_grid")
+        }
+    }
+}
+
+// MARK: - Favorites Store (tvOS)
+
+@MainActor
+final class TVFavoritesStore: ObservableObject {
+    static let shared = TVFavoritesStore()
+
+    @Published private(set) var liveIds: Set<Int> = []
+    @Published private(set) var vodIds: Set<Int> = []
+    @Published private(set) var seriesIds: Set<Int> = []
+
+    private var loadedPlaylistId: UUID?
+
+    func load(playlistId: UUID, force: Bool = false) async {
+        if !force, loadedPlaylistId == playlistId { return }
+        loadedPlaylistId = playlistId
+        do {
+            let rows = try await AppDatabase.shared.read { db in
+                try DBFavorite
+                    .filter(Column("playlistId") == playlistId)
+                    .order(Column("createdAt").desc)
+                    .fetchAll(db)
+            }
+            liveIds = Set(rows.filter { $0.type == "live" }.map(\.streamId))
+            vodIds = Set(rows.filter { $0.type == "vod" }.map(\.streamId))
+            seriesIds = Set(rows.filter { $0.type == "series" }.map(\.streamId))
+        } catch {
+            print("[TVFavoritesStore] load failed: \(error)")
+        }
+    }
+
+    func isFavorite(streamId: Int, type: String) -> Bool {
+        switch type {
+        case "live":   return liveIds.contains(streamId)
+        case "vod":    return vodIds.contains(streamId)
+        case "series": return seriesIds.contains(streamId)
+        default:       return false
+        }
+    }
+
+    func toggle(playlistId: UUID, streamId: Int, type: String) {
+        let wasFav = isFavorite(streamId: streamId, type: type)
+        switch type {
+        case "live":
+            if wasFav { liveIds.remove(streamId) } else { liveIds.insert(streamId) }
+        case "vod":
+            if wasFav { vodIds.remove(streamId) } else { vodIds.insert(streamId) }
+        case "series":
+            if wasFav { seriesIds.remove(streamId) } else { seriesIds.insert(streamId) }
+        default:
+            return
+        }
+
+        Task {
+            do {
+                try await AppDatabase.shared.write { db in
+                    if wasFav {
+                        try db.execute(
+                            sql: "DELETE FROM favorite WHERE streamId = ? AND playlistId = ? AND type = ?",
+                            arguments: [streamId, playlistId, type]
+                        )
+                    } else {
+                        let fav = DBFavorite(
+                            streamId: streamId,
+                            playlistId: playlistId,
+                            type: type,
+                            createdAt: Date()
+                        )
+                        try fav.save(db)
+                    }
+                }
+            } catch {
+                print("[TVFavoritesStore] toggle failed: \(error)")
+            }
+        }
+    }
+}
+
 // MARK: - Continue Watching Category Exclusions
 
 /// Playlist + içerik tipi başına "İzlemeye Devam Et" (watch history) dışına alınan kategori

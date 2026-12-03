@@ -41,6 +41,7 @@ struct PlayerView: View {
     let items: [PlayableItem]
 
     @StateObject private var player = MPVPlayer()
+    @ObservedObject private var epgService = TVEPGService.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var currentIndex: Int
@@ -76,6 +77,14 @@ struct PlayerView: View {
 
     private var currentItem: PlayableItem { items[currentIndex] }
     private var isLiveStream: Bool { currentItem.historyTags?.type == "live" }
+    private var currentLiveStreamId: Int? {
+        guard isLiveStream, let raw = currentItem.historyTags?.streamId else { return nil }
+        return Int(raw)
+    }
+    private var currentEPG: TVEPGSnapshot? {
+        guard let sid = currentLiveStreamId else { return nil }
+        return epgService.snapshot(for: sid)
+    }
     private var canGoPrevious: Bool { currentIndex > 0 }
     private var canGoNext: Bool { currentIndex < items.count - 1 }
     private var hasMultipleItems: Bool { items.count > 1 }
@@ -170,6 +179,7 @@ struct PlayerView: View {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
             player.load(currentItem.url, startAt: resumeStartSeconds(for: currentItem))
+            prefetchEPGAroundCurrent()
             startSaveHistoryTimer()
             if isLiveStream {
                 controlsVisible = false
@@ -327,12 +337,25 @@ struct PlayerView: View {
         currentIndex = index
         hasAppliedTrackPreferences = false
         player.load(currentItem.url, startAt: resumeStartSeconds(for: currentItem))
+        prefetchEPGAroundCurrent()
         if showFullControls {
             presentControls()
         } else {
             showZapperBanner()
             restoreFullscreenFocus()
         }
+    }
+
+    private func prefetchEPGAroundCurrent() {
+        guard isLiveStream else { return }
+        let lo = max(0, currentIndex - 2)
+        let hi = min(items.count - 1, currentIndex + 2)
+        guard lo <= hi else { return }
+        let ids = (lo...hi).compactMap { idx -> Int? in
+            guard let raw = items[idx].historyTags?.streamId else { return nil }
+            return Int(raw)
+        }
+        epgService.prefetch(streamIds: ids)
     }
 
     private func resumeStartSeconds(for item: PlayableItem) -> TimeInterval {
@@ -448,7 +471,14 @@ struct PlayerView: View {
     private var liveZapperBanner: some View {
         VStack {
             Spacer()
-            HStack(spacing: 24) {
+            HStack(alignment: .center, spacing: 24) {
+                ChannelLogoBadge(
+                    url: currentItem.historyTags?.imageURL.flatMap(URL.init(string:)),
+                    width: 68,
+                    height: 48,
+                    cornerRadius: 12
+                )
+
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 12) {
                         Text("CANLI")
@@ -472,6 +502,12 @@ struct PlayerView: View {
                                 .padding(.vertical, 5)
                                 .background(.white.opacity(0.18), in: Capsule())
                         }
+
+                        if let current = currentEPG?.current {
+                            Text(current.timeRangeText)
+                                .font(.callout.monospacedDigit().weight(.medium))
+                                .foregroundStyle(.white.opacity(0.72))
+                        }
                     }
 
                     Text(currentItem.title)
@@ -479,7 +515,28 @@ struct PlayerView: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
 
-                    if hasMultipleItems {
+                    if let current = currentEPG?.current {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 12) {
+                                Text(current.title)
+                                    .font(.headline.weight(.medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(1)
+
+                                if let next = currentEPG?.next {
+                                    Text("·")
+                                        .foregroundStyle(.white.opacity(0.4))
+                                    Text("\(L("tv.epg.next_prefix")): \(next.title)")
+                                        .font(.callout)
+                                        .foregroundStyle(.white.opacity(0.62))
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            EPGProgressBar(progress: current.progress(), height: 4)
+                                .frame(maxWidth: 460)
+                        }
+                    } else if hasMultipleItems {
                         Text(L("tv.player.remote_hint"))
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.7))
@@ -487,10 +544,14 @@ struct PlayerView: View {
                 }
                 Spacer()
             }
-            .padding(.horizontal, 44)
-            .padding(.vertical, 26)
+            .padding(.horizontal, 38)
+            .padding(.vertical, 24)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .background(Color.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+            )
             .padding(.horizontal, 80)
             .padding(.bottom, 54)
         }
@@ -538,6 +599,32 @@ struct PlayerView: View {
                                 .padding(.vertical, 4)
                                 .background(.white.opacity(0.18), in: Capsule())
                         }
+                        if isLiveStream, let current = currentEPG?.current {
+                            Text(current.timeRangeText)
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.72))
+                        }
+                    }
+                    if isLiveStream, let current = currentEPG?.current {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 10) {
+                                Text(current.title)
+                                    .font(.headline.weight(.medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(1)
+                                if let next = currentEPG?.next {
+                                    Text("·")
+                                        .foregroundStyle(.white.opacity(0.4))
+                                    Text("\(L("tv.epg.next_prefix")): \(next.title)")
+                                        .font(.callout)
+                                        .foregroundStyle(.white.opacity(0.62))
+                                        .lineLimit(1)
+                                }
+                            }
+                            EPGProgressBar(progress: current.progress(), height: 4)
+                                .frame(maxWidth: 420)
+                        }
+                        .padding(.top, 2)
                     }
                     if player.isPaused {
                         Label("Duraklatıldı", systemImage: "pause.fill")
@@ -821,6 +908,7 @@ private struct LiveChannelDrawer: View {
     let onSelect: (Int) -> Void
     let onClose: () -> Void
 
+    @ObservedObject private var epgService = TVEPGService.shared
     @FocusState private var focusedIndex: Int?
 
     var body: some View {
@@ -842,46 +930,78 @@ private struct LiveChannelDrawer: View {
 
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 10) {
+                        LazyVStack(spacing: 8) {
                             ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                                 let isCurrent = idx == currentIndex
+                                let isFocused = focusedIndex == idx
+                                let sid = item.historyTags.flatMap { Int($0.streamId) }
+                                let epg = sid.flatMap { epgService.snapshot(for: $0) }
+
                                 Button {
                                     onSelect(idx)
                                 } label: {
                                     HStack(spacing: 14) {
                                         Text("\(idx + 1)")
-                                            .font(.callout.monospacedDigit().weight(.semibold))
-                                            .foregroundStyle(isCurrent ? Color.accentColor : .white.opacity(0.55))
-                                            .frame(width: 52, alignment: .trailing)
+                                            .font(.caption.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(
+                                                isFocused ? .black.opacity(0.65) : (isCurrent ? Color.accentColor : .white.opacity(0.5))
+                                            )
+                                            .frame(width: 44, alignment: .trailing)
 
-                                        Text(item.title)
-                                            .font(.headline)
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
+                                        ChannelLogoBadge(
+                                            url: item.historyTags?.imageURL.flatMap(URL.init(string:)),
+                                            width: 44,
+                                            height: 30,
+                                            cornerRadius: 7
+                                        )
 
-                                        Spacer()
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(item.title)
+                                                .font(.system(size: 20, weight: .semibold))
+                                                .foregroundStyle(isFocused ? .black : .white)
+                                                .lineLimit(1)
+
+                                            if let current = epg?.current {
+                                                Text(current.title)
+                                                    .font(.system(size: 15))
+                                                    .foregroundStyle(isFocused ? .black.opacity(0.72) : .white.opacity(0.62))
+                                                    .lineLimit(1)
+
+                                                EPGProgressBar(
+                                                    progress: current.progress(),
+                                                    height: 3,
+                                                    trackColor: isFocused ? .black.opacity(0.18) : .white.opacity(0.18)
+                                                )
+                                                .frame(maxWidth: 260)
+                                            }
+                                        }
+
+                                        Spacer(minLength: 8)
 
                                         if isCurrent {
                                             Image(systemName: "waveform")
                                                 .font(.callout.weight(.bold))
-                                                .foregroundStyle(Color.accentColor)
+                                                .foregroundStyle(isFocused ? .black : Color.accentColor)
                                         }
                                     }
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 14)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 12)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .buttonStyle(.plain)
                                 .background(
                                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                                         .fill(
-                                            focusedIndex == idx
-                                                ? Color.white.opacity(0.24)
-                                                : (isCurrent ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.06))
+                                            isFocused
+                                                ? Color.white
+                                                : (isCurrent ? Color.accentColor.opacity(0.24) : Color.white.opacity(0.06))
                                         )
                                 )
                                 .id(idx)
                                 .focused($focusedIndex, equals: idx)
+                                .onAppear {
+                                    if let sid { epgService.requestIfNeeded(streamId: sid) }
+                                }
                             }
                         }
                         .padding(.horizontal, 24)
@@ -895,9 +1015,9 @@ private struct LiveChannelDrawer: View {
                     }
                 }
             }
-            .frame(width: 620)
+            .frame(width: 680)
             .background(.ultraThinMaterial)
-            .background(Color.black.opacity(0.72))
+            .background(Color.black.opacity(0.75))
             .ignoresSafeArea()
         }
         .onExitCommand { onClose() }

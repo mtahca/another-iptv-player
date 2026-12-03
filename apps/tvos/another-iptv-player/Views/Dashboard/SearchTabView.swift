@@ -187,7 +187,7 @@ struct SearchTabView: View {
                 LazyHStack(spacing: 32) {
                     ForEach(items) { item in
                         card(item)
-                            .frame(width: 260)
+                            .frame(width: 230)
                     }
                 }
                 .padding(.vertical, 8)

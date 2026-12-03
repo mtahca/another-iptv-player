@@ -4,6 +4,7 @@ import GRDB
 struct MoviesTabView: View {
     let playlist: Playlist
     @EnvironmentObject private var contentStore: PlaylistContentStore
+    @ObservedObject private var favoritesStore = TVFavoritesStore.shared
     @State private var selectedMovie: DBVODStream?
     @State private var navigatedCategory: DBCategory?
 
@@ -11,7 +12,7 @@ struct MoviesTabView: View {
         CategoryListView(
             categories: contentStore.vodCategories,
             itemsForCategory: { contentStore.vodStreamsByCategoryId[$0.id] ?? [] },
-            cardWidth: 280,
+            cardWidth: 230,
             emptyTitle: L("movies.empty"),
             emptyIcon: "film",
             shelfEmptyMessage: L("movies.empty"),
@@ -26,27 +27,35 @@ struct MoviesTabView: View {
             PosterCard(
                 title: item.stream.name,
                 subtitle: nil,
-                imageURL: item.stream.streamIcon.flatMap(URL.init(string:))
-            ) {
-                selectedMovie = item.stream
-            }
+                imageURL: item.stream.streamIcon.flatMap(URL.init(string:)),
+                posterWidth: 230,
+                isFavorite: favoritesStore.isFavorite(streamId: item.stream.streamId, type: "vod"),
+                action: { selectedMovie = item.stream },
+                onToggleFavorite: {
+                    favoritesStore.toggle(playlistId: playlist.id, streamId: item.stream.streamId, type: "vod")
+                }
+            )
         }
         .navigationTitle(L("dashboard.movies"))
         .navigationDestination(item: $navigatedCategory) { category in
             CategoryGridView(
                 title: category.name,
                 items: contentStore.vodStreamsByCategoryId[category.id] ?? [],
-                cardWidth: 280,
+                cardWidth: 230,
                 emptyIcon: "film",
                 emptyMessage: L("movies.empty")
             ) { (item: VODWithCategory) in
                 PosterCard(
                     title: item.stream.name,
                     subtitle: nil,
-                    imageURL: item.stream.streamIcon.flatMap(URL.init(string:))
-                ) {
-                    selectedMovie = item.stream
-                }
+                    imageURL: item.stream.streamIcon.flatMap(URL.init(string:)),
+                    posterWidth: 230,
+                    isFavorite: favoritesStore.isFavorite(streamId: item.stream.streamId, type: "vod"),
+                    action: { selectedMovie = item.stream },
+                    onToggleFavorite: {
+                        favoritesStore.toggle(playlistId: playlist.id, streamId: item.stream.streamId, type: "vod")
+                    }
+                )
             }
         }
         .fullScreenCover(item: $selectedMovie) { movie in

@@ -15,7 +15,7 @@ struct ContinueWatchingShelf: View {
     @Query<RecentWatchHistoryRequest> private var historyItems: [DBWatchHistory]
     @ObservedObject private var excludedStore = ContinueWatchingExcludedCategoryStore.shared
 
-    private let cardWidth: CGFloat = 360
+    private let cardWidth: CGFloat = 248
 
     init(playlist: Playlist, typeFilter: String?, onPlay: @escaping (DBWatchHistory) -> Void) {
         self.playlist = playlist
@@ -109,7 +109,7 @@ private struct HistoryCard: View {
         }
     }
 
-    private var thumbHeight: CGFloat { width * 9.0 / 16.0 }
+    private var thumbHeight: CGFloat { item.type == "live" ? 116 : width * 9.0 / 16.0 }
 
     private var progress: Double {
         guard item.durationMs > 0 else { return 0 }
@@ -132,7 +132,27 @@ private struct HistoryCard: View {
 
     @ViewBuilder
     private var thumbnail: some View {
-        if let url = item.imageURL.flatMap(URL.init(string:)) {
+        if item.type == "live" {
+            ZStack {
+                LinearGradient(
+                    colors: [Color.white.opacity(0.12), Color.white.opacity(0.05)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                if let url = item.imageURL.flatMap(URL.init(string:)) {
+                    LazyImage(url: url) { state in
+                        if let image = state.image {
+                            image.resizable().scaledToFit()
+                                .frame(maxWidth: width * 0.56, maxHeight: 46)
+                        } else {
+                            placeholder
+                        }
+                    }
+                } else {
+                    placeholder
+                }
+            }
+        } else if let url = item.imageURL.flatMap(URL.init(string:)) {
             LazyImage(url: url) { state in
                 if let image = state.image {
                     image.resizable().scaledToFill()

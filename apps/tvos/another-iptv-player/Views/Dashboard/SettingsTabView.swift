@@ -6,6 +6,7 @@ struct SettingsTabView: View {
     let onSwitchPlaylist: () -> Void
     @EnvironmentObject private var contentStore: PlaylistContentStore
     @ObservedObject private var excludedHistoryStore = ContinueWatchingExcludedCategoryStore.shared
+    @AppStorage("tv_live_layout_mode") private var liveLayoutModeRaw: String = TVLiveLayoutMode.twoColumnList.rawValue
 
     @State private var filterAdultContent: Bool
     @State private var isRefreshing = false
@@ -39,6 +40,14 @@ struct SettingsTabView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                }
+            }
+
+            Section(L("tv.live.layout.section")) {
+                Picker(L("tv.live.layout.title"), selection: $liveLayoutModeRaw) {
+                    ForEach(TVLiveLayoutMode.allCases) { mode in
+                        Text(mode.localizedTitle).tag(mode.rawValue)
+                    }
                 }
             }
 

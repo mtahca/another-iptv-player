@@ -1,7 +1,7 @@
 import Foundation
 
 // MARK: - Safe Decoder Extension
-extension KeyedDecodingContainer {
+nonisolated extension KeyedDecodingContainer {
     func decodeFlexibleStringIfPresent(forKey key: K) -> String? {
         if let stringValue = try? decodeIfPresent(String.self, forKey: key) {
             return stringValue
@@ -240,7 +240,7 @@ struct XtreamSeries: Codable, Identifiable {
 }
 
 // MARK: - Error-Safe Decodable
-struct FailableDecodable<Base: Decodable>: Decodable {
+nonisolated struct FailableDecodable<Base: Decodable>: Decodable {
     let base: Base?
 
     init(from decoder: Decoder) throws {

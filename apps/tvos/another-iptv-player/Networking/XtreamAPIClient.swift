@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 enum XtreamError: LocalizedError {
@@ -179,4 +180,263 @@ class XtreamAPIClient {
         return try await fetch(action: "get_vod_info", queryItems: queryItems)
     }
 
+    func getShortEPG(streamId: Int, limit: Int = 4) async throws -> [XtreamShortEPGListing] {
+        let queryItems = [
+            URLQueryItem(name: "stream_id", value: String(streamId)),
+            URLQueryItem(name: "limit", value: String(limit)),
+        ]
+        let response: XtreamShortEPGResponse = try await fetch(action: "get_short_epg", queryItems: queryItems)
+        return response.epgListings
+    }
+
+}
+
+// MARK: - Lightweight On-Demand EPG for Apple TV
+
+nonisolated struct XtreamShortEPGResponse: Decodable, Sendable {
+    let epgListings: [XtreamShortEPGListing]
+
+    enum CodingKeys: String, CodingKey {
+        case epgListings = "epg_listings"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        let raw = (try? container?.decodeIfPresent([FailableDecodable<XtreamShortEPGListing>].self, forKey: .epgListings)) ?? nil
+        epgListings = (raw ?? []).compactMap { $0.base }
+    }
+}
+
+nonisolated struct XtreamShortEPGListing: Decodable, Sendable {
+    let title: String?
+    let description: String?
+    let startTimestamp: Int?
+    let stopTimestamp: Int?
+    let start: String?
+    let end: String?
+
+    enum CodingKeys: String, CodingKey {
+        case title, description, start, end
+        case startTimestamp = "start_timestamp"
+        case stopTimestamp = "stop_timestamp"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        title = container?.decodeFlexibleStringIfPresent(forKey: .title)
+        description = container?.decodeFlexibleStringIfPresent(forKey: .description)
+        startTimestamp = container?.decodeFlexibleIntIfPresent(forKey: .startTimestamp)
+        stopTimestamp = container?.decodeFlexibleIntIfPresent(forKey: .stopTimestamp)
+        start = container?.decodeFlexibleStringIfPresent(forKey: .start)
+        end = container?.decodeFlexibleStringIfPresent(forKey: .end)
+    }
+
+    var decodedTitle: String {
+        (title?.tvEPGDecodedBase64OrSelf ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var decodedDescription: String? {
+        let raw = (description?.tvEPGDecodedBase64OrSelf ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? nil : raw
+    }
+}
+
+nonisolated private extension String {
+    var tvEPGDecodedBase64OrSelf: String {
+        let s = self
+        guard !s.isEmpty, s.utf8.count % 4 == 0 else { return s }
+        for b in s.utf8 {
+            let isUpper = b >= 0x41 && b <= 0x5A
+            let isLower = b >= 0x61 && b <= 0x7A
+            let isDigit = b >= 0x30 && b <= 0x39
+            let isSym = b == 0x2B || b == 0x2F || b == 0x3D
+            if !(isUpper || isLower || isDigit || isSym) { return s }
+        }
+        guard let data = Data(base64Encoded: s),
+              let decoded = String(data: data, encoding: .utf8) else { return s }
+        for scalar in decoded.unicodeScalars {
+            let v = scalar.value
+            if v < 0x20, v != 0x09, v != 0x0A, v != 0x0D { return s }
+        }
+        return decoded
+    }
+}
+
+nonisolated struct TVEPGProgram: Equatable, Sendable {
+    let title: String
+    let description: String?
+    let start: Date
+    let end: Date
+
+    func progress(at now: Date = Date()) -> Double {
+        let total = end.timeIntervalSince(start)
+        guard total > 0 else { return 0 }
+        let elapsed = now.timeIntervalSince(start)
+        return min(max(elapsed / total, 0), 1)
+    }
+
+    var timeRangeText: String {
+        "\(Self.formatTime(start)) – \(Self.formatTime(end))"
+    }
+
+    private static func formatTime(_ date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+        let h = comps.hour ?? 0
+        let m = comps.minute ?? 0
+        return String(format: "%02d:%02d", h, m)
+    }
+}
+
+nonisolated struct TVEPGSnapshot: Equatable, Sendable {
+    let current: TVEPGProgram?
+    let next: TVEPGProgram?
+    let fetchedAt: Date
+
+    var isEmpty: Bool { current == nil && next == nil }
+}
+
+/// Fast, non-blocking, rate-limited short-EPG cache for Apple TV.
+/// Fetches `get_short_epg` lazily for visible/focused/playing channels without
+/// ever blocking app startup or slowing down channel switching.
+@MainActor
+final class TVEPGService: ObservableObject {
+    static let shared = TVEPGService()
+
+    @Published private(set) var snapshots: [Int: TVEPGSnapshot] = [:]
+
+    private var activePlaylist: Playlist?
+    private var inFlight: Set<Int> = []
+    private var pendingQueue: [Int] = []
+    private var activeWorkers = 0
+    private let maxConcurrentRequests = 4
+
+    private let hitTTL: TimeInterval = 600   // 10 min
+    private let missTTL: TimeInterval = 180  // 3 min
+
+    private let epgSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 10
+        config.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: config)
+    }()
+
+    func configure(playlist: Playlist) {
+        if activePlaylist?.id == playlist.id { return }
+        activePlaylist = playlist
+        snapshots.removeAll()
+        inFlight.removeAll()
+        pendingQueue.removeAll()
+    }
+
+    func snapshot(for streamId: Int) -> TVEPGSnapshot? {
+        guard let snap = snapshots[streamId] else { return nil }
+        let now = Date()
+        if let current = snap.current, now > current.end {
+            // Current program ended; promote next if it's now active and refresh in background.
+            requestIfNeeded(streamId: streamId, force: true)
+            if let next = snap.next, now >= next.start && now <= next.end {
+                return TVEPGSnapshot(current: next, next: nil, fetchedAt: snap.fetchedAt)
+            }
+        }
+        return snap
+    }
+
+    func requestIfNeeded(streamId: Int, force: Bool = false) {
+        guard let playlist = activePlaylist, playlist.kind == .xtream else { return }
+        if !force, let existing = snapshots[streamId] {
+            let ttl = existing.isEmpty ? missTTL : hitTTL
+            if Date().timeIntervalSince(existing.fetchedAt) < ttl {
+                if let current = existing.current, Date() > current.end {
+                    // Program rolled over — allow refresh.
+                } else {
+                    return
+                }
+            }
+        }
+        guard !inFlight.contains(streamId) else { return }
+        if !pendingQueue.contains(streamId) {
+            pendingQueue.append(streamId)
+            // Keep queue bounded so rapid scrolling never creates a stale backlog.
+            if pendingQueue.count > 40 {
+                pendingQueue.removeFirst(pendingQueue.count - 40)
+            }
+        }
+        drainQueue()
+    }
+
+    func prefetch(streamIds: [Int]) {
+        for id in streamIds {
+            requestIfNeeded(streamId: id)
+        }
+    }
+
+    private func drainQueue() {
+        guard let playlist = activePlaylist, playlist.kind == .xtream else {
+            pendingQueue.removeAll()
+            return
+        }
+        while activeWorkers < maxConcurrentRequests, !pendingQueue.isEmpty {
+            // LIFO: prioritize the most recently visible/focused channel for instant UI feel.
+            let streamId = pendingQueue.removeLast()
+            guard !inFlight.contains(streamId) else { continue }
+            inFlight.insert(streamId)
+            activeWorkers += 1
+
+            let targetPlaylistId = playlist.id
+            let client = XtreamAPIClient(playlist: playlist, urlSession: epgSession)
+
+            Task { [weak self] in
+                let result = await Self.fetchSnapshot(client: client, streamId: streamId)
+                guard let self else { return }
+                self.activeWorkers -= 1
+                self.inFlight.remove(streamId)
+                if self.activePlaylist?.id == targetPlaylistId {
+                    self.snapshots[streamId] = result
+                }
+                self.drainQueue()
+            }
+        }
+    }
+
+    nonisolated private static func fetchSnapshot(client: XtreamAPIClient, streamId: Int) async -> TVEPGSnapshot {
+        let now = Date()
+        do {
+            let listings = try await client.getShortEPG(streamId: streamId, limit: 4)
+            let programs = listings.compactMap { parseProgram($0) }.sorted { $0.start < $1.start }
+            let current = programs.first { $0.start <= now && $0.end > now }
+                ?? programs.first { $0.end > now && $0.start.timeIntervalSince(now) < 300 }
+            let next: TVEPGProgram?
+            if let current {
+                next = programs.first { $0.start >= current.end.addingTimeInterval(-60) && $0.title != current.title }
+            } else {
+                next = programs.first { $0.start > now }
+            }
+            return TVEPGSnapshot(current: current, next: next, fetchedAt: now)
+        } catch {
+            return TVEPGSnapshot(current: nil, next: nil, fetchedAt: now)
+        }
+    }
+
+    nonisolated private static func parseProgram(_ item: XtreamShortEPGListing) -> TVEPGProgram? {
+        let title = item.decodedTitle
+        guard !title.isEmpty else { return nil }
+        guard let start = parseDate(timestamp: item.startTimestamp, string: item.start),
+              let end = parseDate(timestamp: item.stopTimestamp, string: item.end),
+              end > start else {
+            return nil
+        }
+        return TVEPGProgram(title: title, description: item.decodedDescription, start: start, end: end)
+    }
+
+    nonisolated private static func parseDate(timestamp: Int?, string: String?) -> Date? {
+        if let ts = timestamp, ts > 1_000_000_000 {
+            return Date(timeIntervalSince1970: TimeInterval(ts))
+        }
+        guard let string, !string.isEmpty else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.date(from: string)
+    }
 }
