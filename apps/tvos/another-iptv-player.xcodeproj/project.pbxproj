@@ -45,6 +45,7 @@
 		BADDA65E2667EDBF185B42E5 /* SeriesDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43C08D4AEDD6F0D73ACEE91F /* SeriesDetailView.swift */; };
 		BC7DF2D075AB7280CC40E87A /* MovieDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22A94F6B30062A336D287D08 /* MovieDetailView.swift */; };
 		C0744571D0E9E38D7313BB2E /* CategoryGridView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E5A9389F8A082818632AF8C /* CategoryGridView.swift */; };
+		C3D4E5F60718293A4B5C6D7E /* MPVKit in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E5F60718293A4B5C6D /* MPVKit */; };
 		C492E8DAB8DC8FE82FDB0304 /* SettingsTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B24C150D714C15CAA22B9DC4 /* SettingsTabView.swift */; };
 		C78282A833BDC02FEE43ABB8 /* MPVVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42A80241AEEFF745ECF70669 /* MPVVideoView.swift */; };
 		CA8FA5CE2E95D6BB49945687 /* Persistence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E8DD31C11E8FA5A4D57E8D5 /* Persistence.swift */; };
@@ -122,6 +123,7 @@
 			files = (
 				1AFA95C9EB4D75C8D286049D /* GRDB in Frameworks */,
 				6E2B5E6165212F775CC44769 /* GRDBQuery in Frameworks */,
+				C3D4E5F60718293A4B5C6D7E /* MPVKit in Frameworks */,
 				DDFF98EBE06BAFB7A9401495 /* Nuke in Frameworks */,
 				240B4D9E2453EC00FCFE8732 /* NukeUI in Frameworks */,
 			);
@@ -277,11 +279,9 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = F70D8E70D3AA14A2EE050D3B /* Build configuration list for PBXNativeTarget "another-iptv-player" */;
 			buildPhases = (
-				74D9E8054544A9AE0BE525A5 /* Prepare libmpv link paths */,
 				DED61F004ECFC9CB562DCE3F /* Sources */,
 				8C9BF7BD92AB6CF007B399A7 /* Resources */,
 				DF3A9F9F82F8ACAC73079F8C /* Frameworks */,
-				88C2CC02D39F3A9A4E803776 /* Embed libmpv dylibs */,
 			);
 			buildRules = (
 			);
@@ -291,6 +291,7 @@
 			packageProductDependencies = (
 				CD828BFA1C68FF8E0C956A97 /* GRDB */,
 				963D16A4683D38599AF5F5BF /* GRDBQuery */,
+				B2C3D4E5F60718293A4B5C6D /* MPVKit */,
 				C46B5CFE55B4CFA7FFE7AAF8 /* Nuke */,
 				43293ADAB578694C731F072B /* NukeUI */,
 			);
@@ -333,6 +334,7 @@
 			packageReferences = (
 				DE3EEE4CC79668991278CE5F /* XCRemoteSwiftPackageReference "GRDB.swift" */,
 				36B1841965C7C1C504FD8FAF /* XCRemoteSwiftPackageReference "GRDBQuery" */,
+				A1B2C3D4E5F60718293A4B5C /* XCRemoteSwiftPackageReference "MPVKit" */,
 				F3A495E62148643ABA831B65 /* XCRemoteSwiftPackageReference "Nuke" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -477,39 +479,13 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = WR23Z8D3R9;
-				HEADER_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/Vendor/libmpv/Headers",
-				);
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				LIBRARY_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/Vendor/libmpv/LinkStaging/$(PLATFORM_NAME)",
-				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"-lmpv",
-					"-lass",
-					"-lavcodec",
-					"-lavfilter",
-					"-lavformat",
-					"-lavutil",
-					"-ldav1d",
-					"-lfreetype",
-					"-lfribidi",
-					"-lharfbuzz",
-					"-lmbedcrypto",
-					"-lmbedtls",
-					"-lmbedx509",
-					"-lpng16",
-					"-lswresample",
-					"-lswscale",
-					"-luchardet",
-					"-lxml2",
 					"-framework",
 					"AVKit",
 				);
@@ -658,39 +634,13 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = WR23Z8D3R9;
-				HEADER_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/Vendor/libmpv/Headers",
-				);
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				LIBRARY_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/Vendor/libmpv/LinkStaging/$(PLATFORM_NAME)",
-				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"-lmpv",
-					"-lass",
-					"-lavcodec",
-					"-lavfilter",
-					"-lavformat",
-					"-lavutil",
-					"-ldav1d",
-					"-lfreetype",
-					"-lfribidi",
-					"-lharfbuzz",
-					"-lmbedcrypto",
-					"-lmbedtls",
-					"-lmbedx509",
-					"-lpng16",
-					"-lswresample",
-					"-lswscale",
-					"-luchardet",
-					"-lxml2",
 					"-framework",
 					"AVKit",
 				);
@@ -735,6 +685,14 @@
 				minimumVersion = 0.11.0;
 			};
 		};
+		A1B2C3D4E5F60718293A4B5C /* XCRemoteSwiftPackageReference "MPVKit" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mpvkit/MPVKit.git";
+			requirement = {
+				kind = exactVersion;
+				version = "1.1.0-n9.0.2";
+			};
+		};
 		DE3EEE4CC79668991278CE5F /* XCRemoteSwiftPackageReference "GRDB.swift" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/groue/GRDB.swift.git";
@@ -763,6 +721,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 36B1841965C7C1C504FD8FAF /* XCRemoteSwiftPackageReference "GRDBQuery" */;
 			productName = GRDBQuery;
+		};
+		B2C3D4E5F60718293A4B5C6D /* MPVKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A1B2C3D4E5F60718293A4B5C /* XCRemoteSwiftPackageReference "MPVKit" */;
+			productName = MPVKit;
 		};
 		C46B5CFE55B4CFA7FFE7AAF8 /* Nuke */ = {
 			isa = XCSwiftPackageProductDependency;

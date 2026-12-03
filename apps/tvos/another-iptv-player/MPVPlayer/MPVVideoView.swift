@@ -1,58 +1,89 @@
 import AVFoundation
 import AVKit
 import CoreMedia
-import GLKit
+import QuartzCore
 import UIKit
 
-final class MPVVideoView: GLKView {
+/// Workaround for MoltenVK occasionally resetting drawableSize to 1×1 during presentation,
+/// which would otherwise cause flicker or a stuck 1×1 surface (mpv-player/mpv#13651).
+final class MPVMetalLayer: CAMetalLayer {
+    override var drawableSize: CGSize {
+        get { super.drawableSize }
+        set {
+            if Int(newValue.width) > 1 && Int(newValue.height) > 1 {
+                super.drawableSize = newValue
+            }
+        }
+    }
+}
+
+final class MPVVideoView: UIView {
     private weak var player: MPVPlayer?
-    private var displayLink: CADisplayLink?
-    private let renderSignal = MPVRenderSignal()
+    private let metalLayer = MPVMetalLayer()
     private var lastAppliedRefreshRate: Float = 0
+    private var bgObserver: NSObjectProtocol?
+    private var fgObserver: NSObjectProtocol?
 
     init(player: MPVPlayer) {
-        let context = EAGLContext(api: .openGLES3) ?? EAGLContext(api: .openGLES2)!
         self.player = player
-        super.init(frame: .zero, context: context)
+        super.init(frame: .zero)
 
-        drawableColorFormat = .RGBA8888
-        drawableDepthFormat = .formatNone
-        drawableStencilFormat = .formatNone
-        enableSetNeedsDisplay = false
         isOpaque = true
         backgroundColor = .black
 
-        // Render at full native scale (3840×2160 on Apple TV 4K) on hardware;
-        // stay at 1× on simulator where OpenGL ES is software-rasterized.
+        metalLayer.framebufferOnly = true
+        metalLayer.backgroundColor = UIColor.black.cgColor
         #if targetEnvironment(simulator)
-        contentScaleFactor = 1.0
+        metalLayer.contentsScale = 1.0
         #else
-        contentScaleFactor = UIScreen.main.scale
+        metalLayer.contentsScale = UIScreen.main.nativeScale
         #endif
+        layer.addSublayer(metalLayer)
 
-        player.attach(glContext: context, renderSignal: renderSignal)
+        player.attach(metalLayer: metalLayer)
 
-        let link = CADisplayLink(target: self, selector: #selector(tick))
-        #if targetEnvironment(simulator)
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
-        #else
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 60)
-        #endif
-        link.add(to: .main, forMode: .common)
-        displayLink = link
+        bgObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.player?.pause()
+                self?.player?.setVideoEnabled(false)
+            }
+        }
+        fgObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.player?.setVideoEnabled(true)
+                self?.player?.play()
+            }
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     deinit {
-        displayLink?.invalidate()
+        if let bgObserver { NotificationCenter.default.removeObserver(bgObserver) }
+        if let fgObserver { NotificationCenter.default.removeObserver(fgObserver) }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.frame = bounds
+        CATransaction.commit()
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         #if !targetEnvironment(simulator)
-        if let scale = window?.windowScene?.screen.scale, scale > 0 {
-            contentScaleFactor = scale
+        if let scale = window?.windowScene?.screen.nativeScale, scale > 0 {
+            metalLayer.contentsScale = scale
         }
         #endif
         if let player {
@@ -100,35 +131,22 @@ final class MPVVideoView: GLKView {
         #endif
     }
 
-    /// Stop the display link and free the OpenGL render context synchronously
-    /// on the main thread before SwiftUI tears down the view / player.
+    /// Tears down the mpv Metal surface cleanly when SwiftUI dismisses the player.
     func teardown() {
         #if !targetEnvironment(simulator)
         if let window, window.responds(to: NSSelectorFromString("avDisplayManager")) {
             window.avDisplayManager.preferredDisplayCriteria = nil
         }
         #endif
-        displayLink?.invalidate()
-        displayLink = nil
-        player?.detachGL()
+        if let bgObserver {
+            NotificationCenter.default.removeObserver(bgObserver)
+            self.bgObserver = nil
+        }
+        if let fgObserver {
+            NotificationCenter.default.removeObserver(fgObserver)
+            self.fgObserver = nil
+        }
+        player?.detachSurface()
         player = nil
-    }
-
-    override func draw(_ rect: CGRect) {
-        guard let player else { return }
-        let w = Int32(drawableWidth)
-        let h = Int32(drawableHeight)
-        guard w > 0, h > 0 else { return }
-        var fbo: GLint = 0
-        glGetIntegerv(GLenum(GL_FRAMEBUFFER_BINDING), &fbo)
-        player.drawGL(fbo: fbo, width: w, height: h)
-    }
-
-    @objc private func tick() {
-        guard renderSignal.consumeDirty(), let player, window != nil else { return }
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        // Poll mpv_render_context_update on the render thread with EAGLContext current.
-        guard player.hasNewFrameToRender(glContext: context) else { return }
-        display()
     }
 }

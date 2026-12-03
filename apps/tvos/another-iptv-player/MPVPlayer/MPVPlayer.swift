@@ -1,7 +1,8 @@
 import Combine
 import Foundation
-import GLKit
+import Libmpv
 import QuartzCore
+import UIKit
 
 public nonisolated struct MPVTrack: Identifiable, Hashable, Sendable {
     public enum Kind: String, Sendable {
@@ -23,28 +24,6 @@ public nonisolated struct MPVTrack: Identifiable, Hashable, Sendable {
             return "\(base) · \(codec)"
         }
         return base
-    }
-}
-
-/// Thread-safe dirty flag shared between mpv's background render-update callback
-/// and the main-thread CADisplayLink tick. Kept `nonisolated` so mpv's C threads
-/// never enter `@MainActor` isolation.
-final nonisolated class MPVRenderSignal: @unchecked Sendable {
-    private let lock = NSLock()
-    private var dirty = false
-
-    func markDirty() {
-        lock.lock()
-        dirty = true
-        lock.unlock()
-    }
-
-    func consumeDirty() -> Bool {
-        lock.lock()
-        let wasDirty = dirty
-        dirty = false
-        lock.unlock()
-        return wasDirty
     }
 }
 
@@ -87,21 +66,18 @@ public final class MPVPlayer: ObservableObject {
         core.dispose()
     }
 
-    func attach(glContext: EAGLContext, renderSignal: MPVRenderSignal) {
-        core.attach(glContext: glContext, renderSignal: renderSignal)
+    func attach(metalLayer: CAMetalLayer) {
+        core.attach(metalLayer: metalLayer)
     }
 
-    func detachGL() {
-        core.detachGL()
-    }
-
-    func hasNewFrameToRender(glContext: EAGLContext) -> Bool {
-        core.pollRenderUpdate(glContext: glContext)
+    func detachSurface() {
+        core.dispose()
     }
 
     public func load(_ url: URL, startAt seconds: TimeInterval = 0) {
         errorMessage = nil
         streamFPS = 0
+        deliveredFPS = 0
         videoWidth = 0
         videoHeight = 0
         isHDR = false
@@ -115,10 +91,7 @@ public final class MPVPlayer: ObservableObject {
     public func seekRelative(_ offset: TimeInterval) { core.seekRelative(offset) }
     public func selectTrack(kind: MPVTrack.Kind, id: Int64) { core.selectTrack(kind: kind, id: id) }
     public func dispose() { core.dispose() }
-
-    public func drawGL(fbo: GLint, width: Int32, height: Int32) {
-        core.drawGL(fbo: fbo, width: width, height: height)
-    }
+    public func setVideoEnabled(_ enabled: Bool) { core.setVideoEnabled(enabled) }
 
     // MARK: - Main-actor property updates called from MPVCore
 
@@ -150,7 +123,7 @@ public final class MPVPlayer: ObservableObject {
     fileprivate func applySelectedSubtitle(_ v: Int64) { selectedSubtitleTrackID = v }
 }
 
-// MARK: - Nonisolated libmpv engine core
+// MARK: - Nonisolated libmpv (MPVKit / MoltenVK + AVFoundation) engine core
 
 private final nonisolated class MPVCore: @unchecked Sendable {
     private static let wakeupCallback: @convention(c) (UnsafeMutableRawPointer?) -> Void = { userdata in
@@ -158,40 +131,14 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         Unmanaged<MPVCore>.fromOpaque(userdata).takeUnretainedValue().drainEvents()
     }
 
-    /// Invoked on mpv's internal threads. Per render.h, this callback MUST NOT
-    /// call any libmpv or OpenGL API; it only flips a lock-protected dirty flag
-    /// consumed on the main thread's CADisplayLink tick.
-    private static let updateCallback: @convention(c) (UnsafeMutableRawPointer?) -> Void = { userdata in
-        guard let userdata else { return }
-        Unmanaged<MPVCore>.fromOpaque(userdata).takeUnretainedValue().signalRenderUpdate()
-    }
-
-    private static let glFrameworkHandle: UnsafeMutableRawPointer? = {
-        dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_NOW)
-    }()
-
-    private static let getProcAddress: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<Int8>?) -> UnsafeMutableRawPointer? = { _, name in
-        guard let name else { return nil }
-        if let handle = MPVCore.glFrameworkHandle,
-           let sym = dlsym(handle, name) {
-            return sym
-        }
-        return dlsym(UnsafeMutableRawPointer(bitPattern: -2), name)
-    }
-
     private let queue = DispatchQueue(label: "MPVPlayer.mpv", qos: .userInitiated)
     private let stateLock = NSLock()
     private var mpv: OpaquePointer?
-    private var renderCtx: OpaquePointer?
     private var retained: Unmanaged<MPVCore>?
     private var isDisposed = false
-    private var glContext: EAGLContext?
-    private var renderSignal: MPVRenderSignal?
     private var pendingLoad: (url: URL, startAt: TimeInterval)?
     private weak var owner: MPVPlayer?
 
-    private var fpsWindowStart: CFTimeInterval = 0
-    private var fpsWindowCount: Int = 0
     private var lastPositionPublishAt: CFTimeInterval = 0
 
     func bind(owner: MPVPlayer) {
@@ -200,25 +147,16 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    func attach(glContext: EAGLContext, renderSignal: MPVRenderSignal) {
+    func attach(metalLayer: CAMetalLayer) {
         dispatchPrecondition(condition: .onQueue(.main))
         stateLock.lock()
-        guard !isDisposed else {
+        guard !isDisposed, mpv == nil else {
             stateLock.unlock()
             return
         }
-        self.glContext = glContext
-        self.renderSignal = renderSignal
-        let alreadyBootstrapped = mpv != nil
-        let hasRenderCtx = renderCtx != nil
         stateLock.unlock()
 
-        let previous = EAGLContext.current()
-        EAGLContext.setCurrent(glContext)
-        defer { EAGLContext.setCurrent(previous) }
-
-        if !alreadyBootstrapped { bootstrap() }
-        if !hasRenderCtx { createRenderContext() }
+        bootstrap(metalLayer: metalLayer)
 
         stateLock.lock()
         let queued = pendingLoad
@@ -228,46 +166,6 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         if let queued {
             load(queued.url, startAt: queued.startAt)
         }
-    }
-
-    /// Must be called on the main (render) thread while the GLKView is being
-    /// dismantled so `mpv_render_context_free` runs with the original EAGLContext
-    /// current and strictly before `mpv_terminate_destroy`.
-    func detachGL() {
-        dispatchPrecondition(condition: .onQueue(.main))
-        stateLock.lock()
-        let ctx = renderCtx
-        let gl = glContext
-        renderCtx = nil
-        renderSignal = nil
-        glContext = nil
-        stateLock.unlock()
-
-        guard let ctx else { return }
-        mpv_render_context_set_update_callback(ctx, nil, nil)
-        let previous = EAGLContext.current()
-        if let gl { EAGLContext.setCurrent(gl) }
-        mpv_render_context_free(ctx)
-        EAGLContext.setCurrent(previous)
-    }
-
-    /// Called on the main (render) thread during CADisplayLink tick with the
-    /// EAGLContext made current. Per render.h, `mpv_render_context_update` must
-    /// run on the render thread with the GL context current, never inside the
-    /// update callback.
-    func pollRenderUpdate(glContext: EAGLContext) -> Bool {
-        dispatchPrecondition(condition: .onQueue(.main))
-        stateLock.lock()
-        let ctx = renderCtx
-        let disposed = isDisposed
-        stateLock.unlock()
-        guard let ctx, !disposed else { return false }
-
-        if EAGLContext.current() !== glContext {
-            EAGLContext.setCurrent(glContext)
-        }
-        let flags = mpv_render_context_update(ctx)
-        return (flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue)) != 0
     }
 
     func load(_ url: URL, startAt seconds: TimeInterval) {
@@ -286,8 +184,10 @@ private final nonisolated class MPVCore: @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self, let handle = self.activeHandle() else { return }
+            // mpv 0.38+ loadfile syntax: loadfile <url> <flags> [<index> [<options>]]
             var tokens = ["loadfile", url.absoluteString, "replace"]
             if seconds > 1.0 {
+                tokens.append("-1")
                 tokens.append("start=\(seconds)")
             }
             let cStrings: [UnsafeMutablePointer<CChar>?] = tokens.map { strdup($0) }
@@ -356,68 +256,17 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         }
     }
 
-    func dispose() {
-        // Ensure OpenGL render context is freed on the main thread before destroying mpv.
-        if Thread.isMainThread {
-            detachGL()
-            queue.async { [self] in
-                self.destroyHandleSync()
-            }
-        } else {
-            DispatchQueue.main.async { [self] in
-                self.detachGL()
-                self.queue.async { [self] in
-                    self.destroyHandleSync()
-                }
-            }
+    func setVideoEnabled(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.activeHandle() else { return }
+            let value = enabled ? "auto" : "no"
+            value.withCString { _ = mpv_set_property_string(handle, "vid", $0) }
         }
     }
 
-    func drawGL(fbo: GLint, width: Int32, height: Int32) {
-        dispatchPrecondition(condition: .onQueue(.main))
-        stateLock.lock()
-        let ctx = renderCtx
-        let disposed = isDisposed
-        stateLock.unlock()
-        guard let ctx, !disposed, width > 0, height > 0 else { return }
-
-        var fboParam = mpv_opengl_fbo(
-            fbo: CInt(fbo),
-            w: CInt(width),
-            h: CInt(height),
-            internal_format: 0
-        )
-        var flipY: CInt = 1
-        // Do not block the main thread waiting for presentation target time;
-        // CADisplayLink paces presentation at the TV's native refresh rate.
-        var blockForTargetTime: CInt = 0
-
-        withUnsafeMutablePointer(to: &fboParam) { fboPtr in
-            withUnsafeMutablePointer(to: &flipY) { flipPtr in
-                withUnsafeMutablePointer(to: &blockForTargetTime) { blockPtr in
-                    var params: [mpv_render_param] = [
-                        mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: fboPtr),
-                        mpv_render_param(type: MPV_RENDER_PARAM_FLIP_Y, data: flipPtr),
-                        mpv_render_param(type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: blockPtr),
-                        mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
-                    ]
-                    _ = params.withUnsafeMutableBufferPointer { buf in
-                        mpv_render_context_render(ctx, buf.baseAddress)
-                    }
-                }
-            }
-        }
-        _ = mpv_render_context_report_swap(ctx)
-
-        let now = CACurrentMediaTime()
-        if fpsWindowStart == 0 { fpsWindowStart = now }
-        fpsWindowCount += 1
-        let elapsed = now - fpsWindowStart
-        if elapsed >= 1.0 {
-            let fps = Double(fpsWindowCount) / elapsed
-            fpsWindowStart = now
-            fpsWindowCount = 0
-            notifyOwner { $0.applyDeliveredFPS(fps) }
+    func dispose() {
+        queue.async { [self] in
+            self.destroyHandleSync()
         }
     }
 
@@ -430,13 +279,6 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         return mpv
     }
 
-    private func signalRenderUpdate() {
-        stateLock.lock()
-        let signal = isDisposed ? nil : renderSignal
-        stateLock.unlock()
-        signal?.markDirty()
-    }
-
     private func notifyOwner(_ update: @escaping @MainActor (MPVPlayer) -> Void) {
         stateLock.lock()
         let target = owner
@@ -447,21 +289,31 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         }
     }
 
-    private func bootstrap() {
+    private func bootstrap(metalLayer: CAMetalLayer) {
         guard let handle = mpv_create() else {
             postError("mpv_create failed")
             return
         }
 
-        _ = mpv_set_option_string(handle, "vo", "libmpv")
+        // Attach MetalLayer directly to libmpv's MoltenVK / gpu-next renderer for
+        // native zero-copy 4K 60fps VideoToolbox hardware decoding on Apple TV.
+        var layerPtr = Int64(bitPattern: UInt64(UInt(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque())))
+        _ = mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &layerPtr)
+        _ = mpv_set_option_string(handle, "vo", "gpu-next")
+        _ = mpv_set_option_string(handle, "gpu-api", "vulkan")
+        _ = mpv_set_option_string(handle, "gpu-context", "moltenvk")
+        // Prefer Apple's native AVFoundation (AVSampleBufferAudioRenderer) audio driver
+        // on tvOS — avoids RemoteIO kAudioUnitErr_InvalidProperty (-10879) failures.
+        _ = mpv_set_option_string(handle, "ao", "avfoundation,audiounit")
+
         #if targetEnvironment(simulator)
         _ = mpv_set_option_string(handle, "hwdec", "no")
         #else
-        // videotoolbox-copy uses Apple TV's VideoToolbox hardware decoder for 4K 60fps
-        // HEVC/H.264/VP9 while uploading standard textures into OpenGL ES 3 safely
-        // (avoids CVOpenGLESTextureCache crashes on 10-bit HDR / interlaced IPTV).
-        _ = mpv_set_option_string(handle, "hwdec", "videotoolbox-copy")
+        _ = mpv_set_option_string(handle, "hwdec", "videotoolbox")
         #endif
+
+        _ = mpv_set_option_string(handle, "hwdec-codecs", "all")
+        _ = mpv_set_option_string(handle, "video-rotate", "no")
         _ = mpv_set_option_string(handle, "keep-open", "yes")
         _ = mpv_set_option_string(handle, "idle", "yes")
         _ = mpv_set_option_string(handle, "audio-display", "no")
@@ -472,16 +324,18 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         _ = mpv_set_option_string(handle, "video-sync", "audio")
         _ = mpv_set_option_string(handle, "framedrop", "vo")
         _ = mpv_set_option_string(handle, "interpolation", "no")
-        _ = mpv_set_option_string(handle, "scale", "bilinear")
-        _ = mpv_set_option_string(handle, "dscale", "bilinear")
-        _ = mpv_set_option_string(handle, "cscale", "bilinear")
         _ = mpv_set_option_string(handle, "vd-lavc-threads", "0")
-        _ = mpv_set_option_string(handle, "tone-mapping", "hable")
-        _ = mpv_set_option_string(handle, "hdr-compute-peak", "no")
-        _ = mpv_set_option_string(handle, "hwdec-codecs", "all")
+        _ = mpv_set_option_string(handle, "subs-match-os-language", "yes")
+        _ = mpv_set_option_string(handle, "subs-fallback", "yes")
         _ = mpv_set_option_string(handle, "osd-level", "0")
         _ = mpv_set_option_string(handle, "osd-on-seek", "no")
         _ = mpv_set_option_string(handle, "osc", "no")
+
+        #if DEBUG
+        _ = mpv_request_log_messages(handle, "v")
+        #else
+        _ = mpv_request_log_messages(handle, "warn")
+        #endif
 
         let st = mpv_initialize(handle)
         if st < 0 {
@@ -497,58 +351,7 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         stateLock.unlock()
 
         mpv_set_wakeup_callback(handle, Self.wakeupCallback, token.toOpaque())
-        _ = mpv_request_log_messages(handle, "warn")
         observeProperties(handle: handle)
-        createRenderContext()
-    }
-
-    private func createRenderContext() {
-        stateLock.lock()
-        let handle = mpv
-        let hasGL = glContext != nil
-        let existingCtx = renderCtx
-        let token = retained
-        stateLock.unlock()
-
-        guard let handle, hasGL, existingCtx == nil else { return }
-
-        let apiType = strdup(MPV_RENDER_API_TYPE_OPENGL)!
-        defer { free(apiType) }
-
-        var gl = mpv_opengl_init_params(
-            get_proc_address: Self.getProcAddress,
-            get_proc_address_ctx: nil
-        )
-        // Keep ADVANCED_CONTROL disabled (0) so pausing CADisplayLink (e.g. tvOS
-        // Control Center / app backgrounding) can never deadlock mpv's core thread.
-        var advanced: CInt = 0
-
-        var ctx: OpaquePointer?
-        let st: CInt = withUnsafeMutablePointer(to: &gl) { glPtr in
-            withUnsafeMutablePointer(to: &advanced) { advPtr in
-                var params: [mpv_render_param] = [
-                    mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: apiType),
-                    mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: glPtr),
-                    mpv_render_param(type: MPV_RENDER_PARAM_ADVANCED_CONTROL, data: advPtr),
-                    mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
-                ]
-                return params.withUnsafeMutableBufferPointer { buf in
-                    mpv_render_context_create(&ctx, handle, buf.baseAddress)
-                }
-            }
-        }
-        if st < 0 {
-            postError("render_context_create: \(String(cString: mpv_error_string(st)))")
-            return
-        }
-
-        stateLock.lock()
-        renderCtx = ctx
-        stateLock.unlock()
-
-        if let ctx, let token {
-            mpv_render_context_set_update_callback(ctx, Self.updateCallback, token.toOpaque())
-        }
     }
 
     private func observeProperties(handle: OpaquePointer) {
@@ -559,7 +362,7 @@ private final nonisolated class MPVCore: @unchecked Sendable {
             (4, "media-title", MPV_FORMAT_STRING),
             (5, "estimated-vf-fps", MPV_FORMAT_DOUBLE),
             (6, "container-fps", MPV_FORMAT_DOUBLE),
-            (7, "vo-drop-frame-count", MPV_FORMAT_INT64),
+            (7, "frame-drop-count", MPV_FORMAT_INT64),
             (8, "vo-delayed-frame-count", MPV_FORMAT_INT64),
             (9, "video-codec", MPV_FORMAT_STRING),
             (10, "hwdec-current", MPV_FORMAT_STRING),
@@ -570,6 +373,7 @@ private final nonisolated class MPVCore: @unchecked Sendable {
             (15, "aid", MPV_FORMAT_INT64),
             (16, "sid", MPV_FORMAT_INT64),
             (17, "video-params/gamma", MPV_FORMAT_STRING),
+            (18, "estimated-display-fps", MPV_FORMAT_DOUBLE),
         ]
         for (rid, name, fmt) in props {
             _ = mpv_observe_property(handle, rid, name, fmt)
@@ -597,7 +401,13 @@ private final nonisolated class MPVCore: @unchecked Sendable {
                 let msg = data.assumingMemoryBound(to: mpv_event_log_message.self).pointee
                 let prefix = msg.prefix.map { String(cString: $0) } ?? ""
                 let text = msg.text.map { String(cString: $0) } ?? ""
-                NSLog("mpv[%@]: %@", prefix, text.trimmingCharacters(in: .newlines))
+                let clean = text.trimmingCharacters(in: .newlines)
+                #if DEBUG
+                print("mpv[\(prefix)]: \(clean)")
+                fflush(stdout)
+                #else
+                NSLog("mpv[%@]: %@", prefix, clean)
+                #endif
             }
         case MPV_EVENT_END_FILE:
             if let data = ev.data {
@@ -635,14 +445,17 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         case 5:
             var v: Double = 0
             _ = mpv_get_property(handle, "estimated-vf-fps", MPV_FORMAT_DOUBLE, &v)
-            notifyOwner { $0.applyStreamFPS(v, fallbackOnly: false) }
+            notifyOwner {
+                $0.applyStreamFPS(v, fallbackOnly: false)
+                if $0.deliveredFPS == 0 { $0.applyDeliveredFPS(v) }
+            }
         case 6:
             var v: Double = 0
             _ = mpv_get_property(handle, "container-fps", MPV_FORMAT_DOUBLE, &v)
             notifyOwner { $0.applyStreamFPS(v, fallbackOnly: true) }
         case 7:
             var v: Int64 = 0
-            _ = mpv_get_property(handle, "vo-drop-frame-count", MPV_FORMAT_INT64, &v)
+            _ = mpv_get_property(handle, "frame-drop-count", MPV_FORMAT_INT64, &v)
             notifyOwner { $0.applyDroppedFrames(v) }
         case 8:
             var v: Int64 = 0
@@ -681,6 +494,12 @@ private final nonisolated class MPVCore: @unchecked Sendable {
             let gamma = fetchString(handle, "video-params/gamma").lowercased()
             let hdr = gamma == "pq" || gamma == "hlg" || gamma == "st2084"
             notifyOwner { $0.applyIsHDR(hdr) }
+        case 18:
+            var v: Double = 0
+            _ = mpv_get_property(handle, "estimated-display-fps", MPV_FORMAT_DOUBLE, &v)
+            if v > 0 {
+                notifyOwner { $0.applyDeliveredFPS(v) }
+            }
         default:
             break
         }

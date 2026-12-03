@@ -26,6 +26,9 @@ packages:
   GRDBQuery:
     url: https://github.com/groue/GRDBQuery.git
     from: 0.11.0
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    exactVersion: "1.1.0-n9.0.2"
   Nuke:
     url: https://github.com/kean/Nuke.git
     from: 13.0.1
@@ -53,7 +56,7 @@ targets:
       properties:
         CFBundleDisplayName: Odin Stream
         CFBundleShortVersionString: "2.0.0"
-        CFBundleVersion: "6"
+        CFBundleVersion: "7"
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -75,35 +78,11 @@ targets:
         PRODUCT_NAME: another-iptv-player
         ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
         SWIFT_OBJC_BRIDGING_HEADER: another-iptv-player/another-iptv-player-Bridging-Header.h
-        HEADER_SEARCH_PATHS:
-          - $(inherited)
-          - $(SRCROOT)/Vendor/libmpv/Headers
-        LIBRARY_SEARCH_PATHS:
-          - $(inherited)
-          - $(SRCROOT)/Vendor/libmpv/LinkStaging/$(PLATFORM_NAME)
         LD_RUNPATH_SEARCH_PATHS:
           - $(inherited)
           - "@executable_path/Frameworks"
         OTHER_LDFLAGS:
           - $(inherited)
-          - -lmpv
-          - -lass
-          - -lavcodec
-          - -lavfilter
-          - -lavformat
-          - -lavutil
-          - -ldav1d
-          - -lfreetype
-          - -lfribidi
-          - -lharfbuzz
-          - -lmbedcrypto
-          - -lmbedtls
-          - -lmbedx509
-          - -lpng16
-          - -lswresample
-          - -lswscale
-          - -luchardet
-          - -lxml2
           - -framework
           - AVKit
         CODE_SIGN_STYLE: Automatic
@@ -112,17 +91,9 @@ targets:
         product: GRDB
       - package: GRDBQuery
         product: GRDBQuery
+      - package: MPVKit
+        product: MPVKit
       - package: Nuke
         product: Nuke
       - package: Nuke
         product: NukeUI
-    preBuildScripts:
-      - name: Prepare libmpv link paths
-        script: |
-          exec "${SRCROOT}/another-iptv-player/scripts/prepare_libmpv_link_paths.sh"
-        basedOnDependencyAnalysis: false
-    postBuildScripts:
-      - name: Embed libmpv dylibs
-        script: |
-          exec "${SRCROOT}/another-iptv-player/scripts/embed_libmpv_frameworks.sh"
-        basedOnDependencyAnalysis: false
