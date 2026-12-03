@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Public Types
 
 /// Parse sonucu tek bir kanal.
-struct ParsedM3UChannel: Equatable, Sendable {
+nonisolated struct ParsedM3UChannel: Equatable, Sendable {
     var name: String
     var url: String
     var tvgId: String?
@@ -14,13 +14,13 @@ struct ParsedM3UChannel: Equatable, Sendable {
     var userAgent: String?
 }
 
-struct ParsedM3UPlaylist: Equatable, Sendable {
+nonisolated struct ParsedM3UPlaylist: Equatable, Sendable {
     var channels: [ParsedM3UChannel]
     /// `#EXTM3U` satırındaki `x-tvg-url` (varsa). v1'de sadece saklanır, EPG için kullanılmaz.
     var epgURL: String?
 }
 
-enum M3UParserError: LocalizedError {
+nonisolated enum M3UParserError: LocalizedError {
     case empty
     case noChannelsFound
 
@@ -52,7 +52,7 @@ enum M3UParserError: LocalizedError {
 /// - Attr değeri içine sızmış newline'ları birleştirir (`joinEXTINFContinuations`).
 /// - EXTINF ve URL aynı satıra yapışık gelmişse (`...,Namehttp://...`) ayırır.
 /// - URL percent-encoding fallback'i ile oynatılabilirliği arttırır.
-enum M3UParser {
+nonisolated enum M3UParser {
 
     // MARK: Tag Prefixes
 

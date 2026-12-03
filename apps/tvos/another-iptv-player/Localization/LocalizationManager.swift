@@ -9,7 +9,7 @@ final class LocalizationManager: ObservableObject {
     static let shared = LocalizationManager()
 
     /// Desteklenen diller — Flutter projesindeki l10n ARB dosyalarıyla aynı.
-    static let supportedLanguages: [AppLanguage] = [
+    nonisolated static let supportedLanguages: [AppLanguage] = [
         .init(code: "system", nativeName: "Sistem Dili", englishName: "System"),
         .init(code: "en", nativeName: "English", englishName: "English"),
         .init(code: "tr", nativeName: "Türkçe", englishName: "Turkish"),
@@ -114,7 +114,7 @@ final class LocalizationManager: ObservableObject {
     }
 }
 
-struct AppLanguage: Identifiable, Equatable {
+nonisolated struct AppLanguage: Identifiable, Equatable, Sendable {
     var id: String { code }
     let code: String
     let nativeName: String
@@ -124,12 +124,12 @@ struct AppLanguage: Identifiable, Equatable {
 /// Global helper — tüm view'larda kullanılır: `L("settings.title")` gibi.
 /// Dil değiştiğinde LocalizationManager @Published yayar, view re-render olur, L() yeni değeri çeker.
 /// `nonisolated` — LocalizedError gibi actor-bağımsız contextlerden de çağrılabilir.
-func L(_ key: String) -> String {
+nonisolated func L(_ key: String) -> String {
     LocalizationManager.resolveLocalizedString(for: key)
 }
 
 /// Parametreli format helper: `L("episode_count", 10)` → `"10 episodes"`.
-func L(_ key: String, _ args: CVarArg...) -> String {
+nonisolated func L(_ key: String, _ args: CVarArg...) -> String {
     let format = LocalizationManager.resolveLocalizedString(for: key)
     return String(format: format, arguments: args)
 }

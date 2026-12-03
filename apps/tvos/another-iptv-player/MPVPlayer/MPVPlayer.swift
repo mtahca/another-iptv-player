@@ -3,8 +3,8 @@ import Foundation
 import GLKit
 import QuartzCore
 
-public struct MPVTrack: Identifiable, Hashable {
-    public enum Kind: String {
+public nonisolated struct MPVTrack: Identifiable, Hashable, Sendable {
+    public enum Kind: String, Sendable {
         case video, audio, sub
     }
 
@@ -26,38 +26,34 @@ public struct MPVTrack: Identifiable, Hashable {
     }
 }
 
+/// Thread-safe dirty flag shared between mpv's background render-update callback
+/// and the main-thread CADisplayLink tick. Kept `nonisolated` so mpv's C threads
+/// never enter `@MainActor` isolation.
+final nonisolated class MPVRenderSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var dirty = false
+
+    func markDirty() {
+        lock.lock()
+        dirty = true
+        lock.unlock()
+    }
+
+    func consumeDirty() -> Bool {
+        lock.lock()
+        let wasDirty = dirty
+        dirty = false
+        lock.unlock()
+        return wasDirty
+    }
+}
+
+/// Main-actor observable wrapper consumed by SwiftUI views. All libmpv C state,
+/// background queue work, and C callbacks live in `nonisolated MPVCore` so
+/// `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` never triggers actor-executor
+/// crashes on mpv's internal threads.
+@MainActor
 public final class MPVPlayer: ObservableObject {
-    private static let wakeupCallback: @convention(c) (UnsafeMutableRawPointer?) -> Void = { userdata in
-        guard let userdata else { return }
-        Unmanaged<MPVPlayer>.fromOpaque(userdata).takeUnretainedValue().drainEvents()
-    }
-
-    private static let updateCallback: @convention(c) (UnsafeMutableRawPointer?) -> Void = { userdata in
-        guard let userdata else { return }
-        Unmanaged<MPVPlayer>.fromOpaque(userdata).takeUnretainedValue().onUpdateRequested()
-    }
-
-    private static let glFrameworkHandle: UnsafeMutableRawPointer? = {
-        dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_NOW)
-    }()
-
-    private static let getProcAddress: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<Int8>?) -> UnsafeMutableRawPointer? = { _, name in
-        guard let name else { return nil }
-        if let handle = MPVPlayer.glFrameworkHandle,
-           let sym = dlsym(handle, name) {
-            return sym
-        }
-        return dlsym(UnsafeMutableRawPointer(bitPattern: -2), name)
-    }
-
-    private let queue = DispatchQueue(label: "MPVPlayer.mpv", qos: .userInitiated)
-    private var mpv: OpaquePointer?
-    private var renderCtx: OpaquePointer?
-    private var retained: Unmanaged<MPVPlayer>?
-    private var isDisposed = false
-    private var glContext: EAGLContext?
-    private var wantsRedraw: (() -> Void)?
-
     @Published public private(set) var isPaused = true
     @Published public private(set) var position: TimeInterval = 0
     @Published public private(set) var duration: TimeInterval = 0
@@ -79,51 +75,217 @@ public final class MPVPlayer: ObservableObject {
     @Published public private(set) var selectedAudioTrackID: Int64 = 0
     @Published public private(set) var selectedSubtitleTrackID: Int64 = 0
 
+    private let core: MPVCore
+
+    public init() {
+        let core = MPVCore()
+        self.core = core
+        core.bind(owner: self)
+    }
+
+    deinit {
+        core.dispose()
+    }
+
+    func attach(glContext: EAGLContext, renderSignal: MPVRenderSignal) {
+        core.attach(glContext: glContext, renderSignal: renderSignal)
+    }
+
+    func detachGL() {
+        core.detachGL()
+    }
+
+    func hasNewFrameToRender(glContext: EAGLContext) -> Bool {
+        core.pollRenderUpdate(glContext: glContext)
+    }
+
+    public func load(_ url: URL, startAt seconds: TimeInterval = 0) {
+        errorMessage = nil
+        streamFPS = 0
+        videoWidth = 0
+        videoHeight = 0
+        isHDR = false
+        core.load(url, startAt: seconds)
+    }
+
+    public func play() { core.setPaused(false) }
+    public func pause() { core.setPaused(true) }
+    public func togglePause() { core.togglePause() }
+    public func seek(to seconds: TimeInterval) { core.seek(to: seconds) }
+    public func seekRelative(_ offset: TimeInterval) { core.seekRelative(offset) }
+    public func selectTrack(kind: MPVTrack.Kind, id: Int64) { core.selectTrack(kind: kind, id: id) }
+    public func dispose() { core.dispose() }
+
+    public func drawGL(fbo: GLint, width: Int32, height: Int32) {
+        core.drawGL(fbo: fbo, width: width, height: height)
+    }
+
+    // MARK: - Main-actor property updates called from MPVCore
+
+    fileprivate func applyPosition(_ v: TimeInterval) { position = v }
+    fileprivate func applyDuration(_ v: TimeInterval) { duration = v }
+    fileprivate func applyPaused(_ v: Bool) { isPaused = v }
+    fileprivate func applyMediaTitle(_ v: String) { mediaTitle = v }
+    fileprivate func applyError(_ v: String) { errorMessage = v }
+    fileprivate func applyDeliveredFPS(_ v: Double) { deliveredFPS = v }
+    fileprivate func applyStreamFPS(_ v: Double, fallbackOnly: Bool) {
+        if !fallbackOnly || streamFPS == 0 {
+            streamFPS = v
+        }
+    }
+    fileprivate func applyDroppedFrames(_ v: Int64) { droppedFrameCount = v }
+    fileprivate func applyDelayedFrames(_ v: Int64) { delayedFrameCount = v }
+    fileprivate func applyVideoCodec(_ v: String) { videoCodec = v }
+    fileprivate func applyHwdecCurrent(_ v: String) { hwdecCurrent = v }
+    fileprivate func applyVideoWidth(_ v: Int) { videoWidth = v }
+    fileprivate func applyVideoHeight(_ v: Int) { videoHeight = v }
+    fileprivate func applyIsHDR(_ v: Bool) { isHDR = v }
+    fileprivate func applyTracks(video: [MPVTrack], audio: [MPVTrack], sub: [MPVTrack]) {
+        videoTracks = video
+        audioTracks = audio
+        subtitleTracks = sub
+    }
+    fileprivate func applySelectedVideo(_ v: Int64) { selectedVideoTrackID = v }
+    fileprivate func applySelectedAudio(_ v: Int64) { selectedAudioTrackID = v }
+    fileprivate func applySelectedSubtitle(_ v: Int64) { selectedSubtitleTrackID = v }
+}
+
+// MARK: - Nonisolated libmpv engine core
+
+private final nonisolated class MPVCore: @unchecked Sendable {
+    private static let wakeupCallback: @convention(c) (UnsafeMutableRawPointer?) -> Void = { userdata in
+        guard let userdata else { return }
+        Unmanaged<MPVCore>.fromOpaque(userdata).takeUnretainedValue().drainEvents()
+    }
+
+    /// Invoked on mpv's internal threads. Per render.h, this callback MUST NOT
+    /// call any libmpv or OpenGL API; it only flips a lock-protected dirty flag
+    /// consumed on the main thread's CADisplayLink tick.
+    private static let updateCallback: @convention(c) (UnsafeMutableRawPointer?) -> Void = { userdata in
+        guard let userdata else { return }
+        Unmanaged<MPVCore>.fromOpaque(userdata).takeUnretainedValue().signalRenderUpdate()
+    }
+
+    private static let glFrameworkHandle: UnsafeMutableRawPointer? = {
+        dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_NOW)
+    }()
+
+    private static let getProcAddress: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<Int8>?) -> UnsafeMutableRawPointer? = { _, name in
+        guard let name else { return nil }
+        if let handle = MPVCore.glFrameworkHandle,
+           let sym = dlsym(handle, name) {
+            return sym
+        }
+        return dlsym(UnsafeMutableRawPointer(bitPattern: -2), name)
+    }
+
+    private let queue = DispatchQueue(label: "MPVPlayer.mpv", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var mpv: OpaquePointer?
+    private var renderCtx: OpaquePointer?
+    private var retained: Unmanaged<MPVCore>?
+    private var isDisposed = false
+    private var glContext: EAGLContext?
+    private var renderSignal: MPVRenderSignal?
+    private var pendingLoad: (url: URL, startAt: TimeInterval)?
+    private weak var owner: MPVPlayer?
+
     private var fpsWindowStart: CFTimeInterval = 0
     private var fpsWindowCount: Int = 0
     private var lastPositionPublishAt: CFTimeInterval = 0
 
-    public init() {}
-
-    deinit {
-        disposeSync()
+    func bind(owner: MPVPlayer) {
+        stateLock.lock()
+        self.owner = owner
+        stateLock.unlock()
     }
 
-    /// Called by MPVGLView once its GL context is ready. `wantsRedraw` is invoked
-    /// from mpv's render-update callback; the view uses it to schedule `display()`.
-    /// Must be called on the main thread — GL context needs to be "current" here
-    /// for `mpv_render_context_create` to query the GL state successfully.
-    public func attach(glContext: EAGLContext, wantsRedraw: @escaping () -> Void) {
+    func attach(glContext: EAGLContext, renderSignal: MPVRenderSignal) {
         dispatchPrecondition(condition: .onQueue(.main))
+        stateLock.lock()
+        guard !isDisposed else {
+            stateLock.unlock()
+            return
+        }
         self.glContext = glContext
-        self.wantsRedraw = wantsRedraw
+        self.renderSignal = renderSignal
+        let alreadyBootstrapped = mpv != nil
+        let hasRenderCtx = renderCtx != nil
+        stateLock.unlock()
 
         let previous = EAGLContext.current()
         EAGLContext.setCurrent(glContext)
         defer { EAGLContext.setCurrent(previous) }
 
-        if mpv == nil { bootstrap() }
-        if renderCtx == nil { createRenderContext() }
+        if !alreadyBootstrapped { bootstrap() }
+        if !hasRenderCtx { createRenderContext() }
+
+        stateLock.lock()
+        let queued = pendingLoad
+        pendingLoad = nil
+        stateLock.unlock()
+
+        if let queued {
+            load(queued.url, startAt: queued.startAt)
+        }
     }
 
-    /// Loads a URL and optionally starts playback at a specific position.
-    /// Using mpv's `start=<sec>` loadfile option is atomic: the demuxer seeks
-    /// before the first frame is decoded, so there is no visible jump and no
-    /// race with `duration` being published.
-    public func load(_ url: URL, startAt seconds: TimeInterval = 0) {
-        NSLog("MPVPlayer: loading %@ startAt=%f", url.absoluteString, seconds)
-        DispatchQueue.main.async { [weak self] in
-            self?.errorMessage = nil
-            self?.streamFPS = 0
-            self?.videoWidth = 0
-            self?.videoHeight = 0
-            self?.isHDR = false
+    /// Must be called on the main (render) thread while the GLKView is being
+    /// dismantled so `mpv_render_context_free` runs with the original EAGLContext
+    /// current and strictly before `mpv_terminate_destroy`.
+    func detachGL() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        stateLock.lock()
+        let ctx = renderCtx
+        let gl = glContext
+        renderCtx = nil
+        renderSignal = nil
+        glContext = nil
+        stateLock.unlock()
+
+        guard let ctx else { return }
+        mpv_render_context_set_update_callback(ctx, nil, nil)
+        let previous = EAGLContext.current()
+        if let gl { EAGLContext.setCurrent(gl) }
+        mpv_render_context_free(ctx)
+        EAGLContext.setCurrent(previous)
+    }
+
+    /// Called on the main (render) thread during CADisplayLink tick with the
+    /// EAGLContext made current. Per render.h, `mpv_render_context_update` must
+    /// run on the render thread with the GL context current, never inside the
+    /// update callback.
+    func pollRenderUpdate(glContext: EAGLContext) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        stateLock.lock()
+        let ctx = renderCtx
+        let disposed = isDisposed
+        stateLock.unlock()
+        guard let ctx, !disposed else { return false }
+
+        if EAGLContext.current() !== glContext {
+            EAGLContext.setCurrent(glContext)
         }
+        let flags = mpv_render_context_update(ctx)
+        return (flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue)) != 0
+    }
+
+    func load(_ url: URL, startAt seconds: TimeInterval) {
+        NSLog("MPVPlayer: loading %@ startAt=%f", url.absoluteString, seconds)
+        stateLock.lock()
+        if isDisposed {
+            stateLock.unlock()
+            return
+        }
+        if mpv == nil {
+            pendingLoad = (url, seconds)
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
+
         queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.isDisposed else { return }
-            // mpv 0.36 loadfile syntax: <url> [<flags> [<options>]].
-            // (The <index> slot between flags and options was only added in
-            // 0.37 — passing it here would make mpv reject the command.)
+            guard let self, let handle = self.activeHandle() else { return }
             var tokens = ["loadfile", url.absoluteString, "replace"]
             if seconds > 1.0 {
                 tokens.append("start=\(seconds)")
@@ -138,12 +300,17 @@ public final class MPVPlayer: ObservableObject {
         }
     }
 
-    public func play()  { setPaused(false) }
-    public func pause() { setPaused(true) }
-
-    public func togglePause() {
+    func setPaused(_ paused: Bool) {
         queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.isDisposed else { return }
+            guard let self, let handle = self.activeHandle() else { return }
+            var flag: CInt = paused ? 1 : 0
+            _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
+        }
+    }
+
+    func togglePause() {
+        queue.async { [weak self] in
+            guard let self, let handle = self.activeHandle() else { return }
             var current: CInt = 0
             _ = mpv_get_property(handle, "pause", MPV_FORMAT_FLAG, &current)
             var flipped: CInt = current == 0 ? 1 : 0
@@ -151,23 +318,23 @@ public final class MPVPlayer: ObservableObject {
         }
     }
 
-    public func seek(to seconds: TimeInterval) {
+    func seek(to seconds: TimeInterval) {
         queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.isDisposed else { return }
+            guard let self, let handle = self.activeHandle() else { return }
             let cmd = "seek \(seconds) absolute"
             cmd.withCString { _ = mpv_command_string(handle, $0) }
         }
     }
 
-    public func seekRelative(_ offset: TimeInterval) {
+    func seekRelative(_ offset: TimeInterval) {
         queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.isDisposed else { return }
+            guard let self, let handle = self.activeHandle() else { return }
             let cmd = "seek \(offset) relative+exact"
             cmd.withCString { _ = mpv_command_string(handle, $0) }
         }
     }
 
-    public func selectTrack(kind: MPVTrack.Kind, id: Int64) {
+    func selectTrack(kind: MPVTrack.Kind, id: Int64) {
         let propName: String
         switch kind {
         case .video: propName = "vid"
@@ -175,7 +342,7 @@ public final class MPVPlayer: ObservableObject {
         case .sub:   propName = "sid"
         }
         queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.isDisposed else { return }
+            guard let self, let handle = self.activeHandle() else { return }
             if id <= 0 {
                 "no".withCString { val in
                     _ = mpv_set_property_string(handle, propName, val)
@@ -189,26 +356,56 @@ public final class MPVPlayer: ObservableObject {
         }
     }
 
-    public func dispose() {
-        queue.async { [weak self] in
-            self?.disposeSync()
+    func dispose() {
+        // Ensure OpenGL render context is freed on the main thread before destroying mpv.
+        if Thread.isMainThread {
+            detachGL()
+            queue.async { [self] in
+                self.destroyHandleSync()
+            }
+        } else {
+            DispatchQueue.main.async { [self] in
+                self.detachGL()
+                self.queue.async { [self] in
+                    self.destroyHandleSync()
+                }
+            }
         }
     }
 
-    /// Called from the GLKView on its GL thread. `fbo` is the bound framebuffer.
-    public func drawGL(fbo: GLint, width: Int32, height: Int32) {
-        guard let ctx = renderCtx else { return }
+    func drawGL(fbo: GLint, width: Int32, height: Int32) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        stateLock.lock()
+        let ctx = renderCtx
+        let disposed = isDisposed
+        stateLock.unlock()
+        guard let ctx, !disposed, width > 0, height > 0 else { return }
 
-        var fboParam = mpv_opengl_fbo(fbo: CInt(fbo), w: CInt(width), h: CInt(height), internal_format: 0)
+        var fboParam = mpv_opengl_fbo(
+            fbo: CInt(fbo),
+            w: CInt(width),
+            h: CInt(height),
+            internal_format: 0
+        )
         var flipY: CInt = 1
+        // Do not block the main thread waiting for presentation target time;
+        // CADisplayLink paces presentation at the TV's native refresh rate.
+        var blockForTargetTime: CInt = 0
 
-        var params: [mpv_render_param] = [
-            mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: &fboParam),
-            mpv_render_param(type: MPV_RENDER_PARAM_FLIP_Y, data: &flipY),
-            mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
-        ]
-        _ = params.withUnsafeMutableBufferPointer { buf in
-            mpv_render_context_render(ctx, buf.baseAddress)
+        withUnsafeMutablePointer(to: &fboParam) { fboPtr in
+            withUnsafeMutablePointer(to: &flipY) { flipPtr in
+                withUnsafeMutablePointer(to: &blockForTargetTime) { blockPtr in
+                    var params: [mpv_render_param] = [
+                        mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: fboPtr),
+                        mpv_render_param(type: MPV_RENDER_PARAM_FLIP_Y, data: flipPtr),
+                        mpv_render_param(type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: blockPtr),
+                        mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
+                    ]
+                    _ = params.withUnsafeMutableBufferPointer { buf in
+                        mpv_render_context_render(ctx, buf.baseAddress)
+                    }
+                }
+            }
         }
         _ = mpv_render_context_report_swap(ctx)
 
@@ -220,11 +417,35 @@ public final class MPVPlayer: ObservableObject {
             let fps = Double(fpsWindowCount) / elapsed
             fpsWindowStart = now
             fpsWindowCount = 0
-            DispatchQueue.main.async { [weak self] in self?.deliveredFPS = fps }
+            notifyOwner { $0.applyDeliveredFPS(fps) }
         }
     }
 
     // MARK: - Private
+
+    private func activeHandle() -> OpaquePointer? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !isDisposed else { return nil }
+        return mpv
+    }
+
+    private func signalRenderUpdate() {
+        stateLock.lock()
+        let signal = isDisposed ? nil : renderSignal
+        stateLock.unlock()
+        signal?.markDirty()
+    }
+
+    private func notifyOwner(_ update: @escaping @MainActor (MPVPlayer) -> Void) {
+        stateLock.lock()
+        let target = owner
+        stateLock.unlock()
+        guard let target else { return }
+        DispatchQueue.main.async {
+            update(target)
+        }
+    }
 
     private func bootstrap() {
         guard let handle = mpv_create() else {
@@ -236,7 +457,10 @@ public final class MPVPlayer: ObservableObject {
         #if targetEnvironment(simulator)
         _ = mpv_set_option_string(handle, "hwdec", "no")
         #else
-        _ = mpv_set_option_string(handle, "hwdec", "videotoolbox")
+        // videotoolbox-copy uses Apple TV's VideoToolbox hardware decoder for 4K 60fps
+        // HEVC/H.264/VP9 while uploading standard textures into OpenGL ES 3 safely
+        // (avoids CVOpenGLESTextureCache crashes on 10-bit HDR / interlaced IPTV).
+        _ = mpv_set_option_string(handle, "hwdec", "videotoolbox-copy")
         #endif
         _ = mpv_set_option_string(handle, "keep-open", "yes")
         _ = mpv_set_option_string(handle, "idle", "yes")
@@ -255,8 +479,6 @@ public final class MPVPlayer: ObservableObject {
         _ = mpv_set_option_string(handle, "tone-mapping", "hable")
         _ = mpv_set_option_string(handle, "hdr-compute-peak", "no")
         _ = mpv_set_option_string(handle, "hwdec-codecs", "all")
-        // We render our own controls + scrubber overlay. Silence mpv's built-in
-        // OSD entirely so the seek/pause text doesn't flash on top of ours.
         _ = mpv_set_option_string(handle, "osd-level", "0")
         _ = mpv_set_option_string(handle, "osd-on-seek", "no")
         _ = mpv_set_option_string(handle, "osc", "no")
@@ -264,63 +486,68 @@ public final class MPVPlayer: ObservableObject {
         let st = mpv_initialize(handle)
         if st < 0 {
             postError("mpv_initialize: \(String(cString: mpv_error_string(st)))")
+            mpv_terminate_destroy(handle)
             return
         }
 
+        let token = Unmanaged.passRetained(self)
+        stateLock.lock()
         mpv = handle
-        retained = Unmanaged.passRetained(self)
-        mpv_set_wakeup_callback(handle, Self.wakeupCallback, retained!.toOpaque())
-        _ = mpv_request_log_messages(handle, "info")
+        retained = token
+        stateLock.unlock()
+
+        mpv_set_wakeup_callback(handle, Self.wakeupCallback, token.toOpaque())
+        _ = mpv_request_log_messages(handle, "warn")
         observeProperties(handle: handle)
         createRenderContext()
     }
 
     private func createRenderContext() {
-        guard let handle = mpv, glContext != nil, renderCtx == nil else { return }
+        stateLock.lock()
+        let handle = mpv
+        let hasGL = glContext != nil
+        let existingCtx = renderCtx
+        let token = retained
+        stateLock.unlock()
 
-        var apiType = strdup(MPV_RENDER_API_TYPE_OPENGL)!
+        guard let handle, hasGL, existingCtx == nil else { return }
+
+        let apiType = strdup(MPV_RENDER_API_TYPE_OPENGL)!
         defer { free(apiType) }
 
         var gl = mpv_opengl_init_params(
             get_proc_address: Self.getProcAddress,
             get_proc_address_ctx: nil
         )
-        var advanced: CInt = 1
-        var params: [mpv_render_param] = [
-            mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: apiType),
-            mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: &gl),
-            mpv_render_param(type: MPV_RENDER_PARAM_ADVANCED_CONTROL, data: &advanced),
-            mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
-        ]
+        // Keep ADVANCED_CONTROL disabled (0) so pausing CADisplayLink (e.g. tvOS
+        // Control Center / app backgrounding) can never deadlock mpv's core thread.
+        var advanced: CInt = 0
 
         var ctx: OpaquePointer?
-        let st = params.withUnsafeMutableBufferPointer { buf in
-            mpv_render_context_create(&ctx, handle, buf.baseAddress)
+        let st: CInt = withUnsafeMutablePointer(to: &gl) { glPtr in
+            withUnsafeMutablePointer(to: &advanced) { advPtr in
+                var params: [mpv_render_param] = [
+                    mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: apiType),
+                    mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: glPtr),
+                    mpv_render_param(type: MPV_RENDER_PARAM_ADVANCED_CONTROL, data: advPtr),
+                    mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
+                ]
+                return params.withUnsafeMutableBufferPointer { buf in
+                    mpv_render_context_create(&ctx, handle, buf.baseAddress)
+                }
+            }
         }
         if st < 0 {
             postError("render_context_create: \(String(cString: mpv_error_string(st)))")
             return
         }
+
+        stateLock.lock()
         renderCtx = ctx
+        stateLock.unlock()
 
-        if let ctx, let retained {
-            mpv_render_context_set_update_callback(ctx, Self.updateCallback, retained.toOpaque())
-        }
-    }
-
-    private func onUpdateRequested() {
-        guard let ctx = renderCtx else { return }
-        let flags = mpv_render_context_update(ctx)
-        if (flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue)) != 0 {
-            wantsRedraw?()
-        }
-    }
-
-    private func setPaused(_ paused: Bool) {
-        queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.isDisposed else { return }
-            var flag: CInt = paused ? 1 : 0
-            _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
+        if let ctx, let token {
+            mpv_render_context_set_update_callback(ctx, Self.updateCallback, token.toOpaque())
         }
     }
 
@@ -351,18 +578,17 @@ public final class MPVPlayer: ObservableObject {
 
     private func drainEvents() {
         queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.isDisposed else { return }
+            guard let self, let handle = self.activeHandle() else { return }
             while true {
                 guard let evPtr = mpv_wait_event(handle, 0) else { break }
                 let ev = evPtr.pointee
                 if ev.event_id == MPV_EVENT_NONE { break }
-                self.handleEvent(ev)
+                self.handleEvent(ev, handle: handle)
             }
         }
     }
 
-    private func handleEvent(_ ev: mpv_event) {
-        guard let handle = mpv else { return }
+    private func handleEvent(_ ev: mpv_event, handle: OpaquePointer) {
         switch ev.event_id {
         case MPV_EVENT_PROPERTY_CHANGE:
             publishProperty(handle: handle, replyId: ev.reply_userdata)
@@ -390,80 +616,71 @@ public final class MPVPlayer: ObservableObject {
         case 1:
             var v: Double = 0
             _ = mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &v)
-            // mpv emits time-pos every decoded frame (~25 Hz). SwiftUI rebuilds
-            // PlayerView on each change, which starves the GL present. The UI
-            // only needs ~4 Hz for the progress bar to look smooth.
             let now = CACurrentMediaTime()
             if now - lastPositionPublishAt < 0.25 { return }
             lastPositionPublishAt = now
-            DispatchQueue.main.async { [weak self] in self?.position = v }
+            notifyOwner { $0.applyPosition(v) }
         case 2:
             var v: Double = 0
             _ = mpv_get_property(handle, "duration", MPV_FORMAT_DOUBLE, &v)
-            DispatchQueue.main.async { [weak self] in self?.duration = v }
+            notifyOwner { $0.applyDuration(v) }
         case 3:
             var v: CInt = 0
             _ = mpv_get_property(handle, "pause", MPV_FORMAT_FLAG, &v)
             let paused = v != 0
-            DispatchQueue.main.async { [weak self] in self?.isPaused = paused }
+            notifyOwner { $0.applyPaused(paused) }
         case 4:
             let title = fetchString(handle, "media-title")
-            DispatchQueue.main.async { [weak self] in self?.mediaTitle = title }
+            notifyOwner { $0.applyMediaTitle(title) }
         case 5:
             var v: Double = 0
             _ = mpv_get_property(handle, "estimated-vf-fps", MPV_FORMAT_DOUBLE, &v)
-            DispatchQueue.main.async { [weak self] in self?.streamFPS = v }
+            notifyOwner { $0.applyStreamFPS(v, fallbackOnly: false) }
         case 6:
             var v: Double = 0
             _ = mpv_get_property(handle, "container-fps", MPV_FORMAT_DOUBLE, &v)
-            DispatchQueue.main.async { [weak self] in
-                if self?.streamFPS == 0 { self?.streamFPS = v }
-            }
+            notifyOwner { $0.applyStreamFPS(v, fallbackOnly: true) }
         case 7:
             var v: Int64 = 0
             _ = mpv_get_property(handle, "vo-drop-frame-count", MPV_FORMAT_INT64, &v)
-            DispatchQueue.main.async { [weak self] in self?.droppedFrameCount = v }
+            notifyOwner { $0.applyDroppedFrames(v) }
         case 8:
             var v: Int64 = 0
             _ = mpv_get_property(handle, "vo-delayed-frame-count", MPV_FORMAT_INT64, &v)
-            DispatchQueue.main.async { [weak self] in self?.delayedFrameCount = v }
+            notifyOwner { $0.applyDelayedFrames(v) }
         case 9:
             let codec = fetchString(handle, "video-codec")
-            DispatchQueue.main.async { [weak self] in self?.videoCodec = codec }
+            notifyOwner { $0.applyVideoCodec(codec) }
         case 10:
             let hw = fetchString(handle, "hwdec-current")
-            DispatchQueue.main.async { [weak self] in self?.hwdecCurrent = hw }
+            notifyOwner { $0.applyHwdecCurrent(hw) }
         case 11:
             var v: Int64 = 0
             _ = mpv_get_property(handle, "dwidth", MPV_FORMAT_INT64, &v)
-            DispatchQueue.main.async { [weak self] in self?.videoWidth = Int(v) }
+            notifyOwner { $0.applyVideoWidth(Int(v)) }
         case 12:
             var v: Int64 = 0
             _ = mpv_get_property(handle, "dheight", MPV_FORMAT_INT64, &v)
-            DispatchQueue.main.async { [weak self] in self?.videoHeight = Int(v) }
+            notifyOwner { $0.applyVideoHeight(Int(v)) }
         case 13:
             let (video, audio, sub) = fetchTracks(handle)
-            DispatchQueue.main.async { [weak self] in
-                self?.videoTracks = video
-                self?.audioTracks = audio
-                self?.subtitleTracks = sub
-            }
+            notifyOwner { $0.applyTracks(video: video, audio: audio, sub: sub) }
         case 14:
             var v: Int64 = 0
             _ = mpv_get_property(handle, "vid", MPV_FORMAT_INT64, &v)
-            DispatchQueue.main.async { [weak self] in self?.selectedVideoTrackID = v }
+            notifyOwner { $0.applySelectedVideo(v) }
         case 15:
             var v: Int64 = 0
             _ = mpv_get_property(handle, "aid", MPV_FORMAT_INT64, &v)
-            DispatchQueue.main.async { [weak self] in self?.selectedAudioTrackID = v }
+            notifyOwner { $0.applySelectedAudio(v) }
         case 16:
             var v: Int64 = 0
             _ = mpv_get_property(handle, "sid", MPV_FORMAT_INT64, &v)
-            DispatchQueue.main.async { [weak self] in self?.selectedSubtitleTrackID = v }
+            notifyOwner { $0.applySelectedSubtitle(v) }
         case 17:
             let gamma = fetchString(handle, "video-params/gamma").lowercased()
             let hdr = gamma == "pq" || gamma == "hlg" || gamma == "st2084"
-            DispatchQueue.main.async { [weak self] in self?.isHDR = hdr }
+            notifyOwner { $0.applyIsHDR(hdr) }
         default:
             break
         }
@@ -511,29 +728,28 @@ public final class MPVPlayer: ObservableObject {
     }
 
     private func postError(_ msg: String) {
-        NSLog("MPVPlayer: \(msg)")
-        DispatchQueue.main.async { [weak self] in self?.errorMessage = msg }
+        NSLog("MPVPlayer: %@", msg)
+        notifyOwner { $0.applyError(msg) }
     }
 
-    private func disposeSync() {
-        if isDisposed { return }
-        isDisposed = true
-
-        if let ctx = renderCtx {
-            mpv_render_context_set_update_callback(ctx, nil, nil)
-            mpv_render_context_free(ctx)
-            renderCtx = nil
+    private func destroyHandleSync() {
+        stateLock.lock()
+        if isDisposed {
+            stateLock.unlock()
+            return
         }
-        if let handle = mpv {
+        isDisposed = true
+        let handle = mpv
+        let token = retained
+        mpv = nil
+        retained = nil
+        pendingLoad = nil
+        stateLock.unlock()
+
+        if let handle {
             mpv_set_wakeup_callback(handle, nil, nil)
             mpv_terminate_destroy(handle)
-            mpv = nil
         }
-        if let r = retained {
-            r.release()
-            retained = nil
-        }
-        glContext = nil
-        wantsRedraw = nil
+        token?.release()
     }
 }

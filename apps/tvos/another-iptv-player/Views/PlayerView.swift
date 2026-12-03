@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import GRDB
@@ -166,6 +167,8 @@ struct PlayerView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
             player.load(currentItem.url, startAt: resumeStartSeconds(for: currentItem))
             startSaveHistoryTimer()
             if isLiveStream {
