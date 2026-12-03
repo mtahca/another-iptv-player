@@ -5,6 +5,7 @@ struct LiveTVTabView: View {
     let playlist: Playlist
     @EnvironmentObject private var contentStore: PlaylistContentStore
     @ObservedObject private var epgService = TVEPGService.shared
+    @ObservedObject private var epgMappingStore = TVEPGMappingStore.shared
     @ObservedObject private var favoritesStore = TVFavoritesStore.shared
 
     @AppStorage("tv_live_layout_mode") private var layoutModeRaw: String = TVLiveLayoutMode.twoColumnList.rawValue
@@ -12,12 +13,13 @@ struct LiveTVTabView: View {
     @State private var selectedCategoryId: String?
     @State private var focusedChannelId: String?
     @State private var playingQueue: PlayableLiveQueue?
+    @State private var epgMappingTarget: EPGChannelMappingTarget?
 
     @FocusState private var focusedCategoryItem: String?
     @FocusState private var focusedRowId: String?
 
-    private static let favoritesCategoryId = "__tv_favorites__"
-    private static let allCategoryId = "__tv_all__"
+    static let favoritesCategoryId = "__tv_favorites__"
+    static let allCategoryId = "__tv_all__"
 
     private var layoutMode: TVLiveLayoutMode {
         TVLiveLayoutMode(rawValue: layoutModeRaw) ?? .twoColumnList
@@ -94,6 +96,7 @@ struct LiveTVTabView: View {
     }
 
     var body: some View {
+        let _ = epgMappingStore.version
         Group {
             if !contentStore.streamsLoaded {
                 VStack(spacing: 20) {
@@ -133,66 +136,89 @@ struct LiveTVTabView: View {
             }
         }
         .fullScreenCover(item: $playingQueue) { session in
-            PlayerView(items: session.items, startIndex: session.startIndex)
+            PlayerView(
+                items: session.items,
+                startIndex: session.startIndex,
+                activeCategoryId: session.categoryId
+            )
+        }
+        .fullScreenCover(item: $epgMappingTarget) { target in
+            EPGChannelMappingSheet(target: target) {
+                epgMappingTarget = nil
+            }
         }
     }
 
     // MARK: - Mode 1: 2-Column Compact List (TiviMate speed + Apple Glass)
 
     private var twoColumnBody: some View {
-        HStack(alignment: .top, spacing: 26) {
-            // Left Column: Categories
-            VStack(alignment: .leading, spacing: 14) {
+        HStack(alignment: .top, spacing: 24) {
+            // Left Column: Crisp Compact Categories List
+            VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(L("tv.live.categories"))
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.65))
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.6))
                     Spacer()
                     Text("\(sidebarCategories.count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.45))
+                        .font(.system(size: 15, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.4))
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 18)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
 
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 6) {
+                    LazyVStack(spacing: 4) {
                         ForEach(sidebarCategories) { cat in
                             let isSelected = cat.id == effectiveCategoryId
                             let isFocused = focusedCategoryItem == cat.id
                             Button {
                                 selectedCategoryId = cat.id
                             } label: {
-                                HStack(spacing: 10) {
+                                HStack(spacing: 9) {
+                                    // Subtle left indicator bar for active category when focus is on channel list
+                                    Capsule()
+                                        .fill(isSelected && !isFocused ? Color.accentColor : Color.clear)
+                                        .frame(width: 3, height: 18)
+
                                     if let icon = cat.icon {
                                         Image(systemName: icon)
-                                            .font(.system(size: 16, weight: .semibold))
+                                            .font(.system(size: 15, weight: .semibold))
                                             .foregroundStyle(
-                                                isFocused ? .black : (cat.id == Self.favoritesCategoryId ? .pink : .white.opacity(0.8))
+                                                isFocused
+                                                    ? .black
+                                                    : (cat.id == Self.favoritesCategoryId ? .pink : .white.opacity(0.78))
                                             )
                                     }
+
                                     Text(cat.title)
-                                        .font(.system(size: 20, weight: isSelected ? .semibold : .medium))
-                                        .foregroundStyle(isFocused ? .black : (isSelected ? .white : .white.opacity(0.75)))
+                                        .font(.system(size: 19, weight: isSelected || isFocused ? .semibold : .regular))
+                                        .foregroundStyle(
+                                            isFocused ? .black : (isSelected ? .white : .white.opacity(0.72))
+                                        )
                                         .lineLimit(1)
-                                    Spacer(minLength: 8)
+
+                                    Spacer(minLength: 6)
+
                                     Text("\(cat.count)")
-                                        .font(.system(size: 16, weight: .medium).monospacedDigit())
-                                        .foregroundStyle(isFocused ? .black.opacity(0.6) : .white.opacity(0.45))
+                                        .font(.system(size: 14, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(isFocused ? .black.opacity(0.55) : .white.opacity(0.4))
                                 }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 12)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .fill(
                                             isFocused
                                                 ? Color.white
-                                                : (isSelected ? Color.white.opacity(0.16) : Color.clear)
+                                                : (isSelected ? Color.white.opacity(0.13) : Color.clear)
                                         )
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(AppleTVFlatButtonStyle())
+                            .scaleEffect(isFocused ? 1.015 : 1.0)
+                            .animation(.easeOut(duration: 0.13), value: isFocused)
                             .focused($focusedCategoryItem, equals: cat.id)
                             .onChange(of: focusedCategoryItem) { _, focused in
                                 if focused == cat.id && selectedCategoryId != cat.id {
@@ -201,37 +227,39 @@ struct LiveTVTabView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 30)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .padding(.bottom, 28)
                 }
             }
-            .frame(width: 340)
+            .frame(width: 328)
             .background(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
                     .fill(.ultraThinMaterial)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .fill(Color.black.opacity(0.35))
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .fill(Color.black.opacity(0.36))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
                     )
             )
             .focusSection()
 
             // Right Column: Focused Channel EPG Header + Compact Channel Rows
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 16) {
                 focusedEPGHeader
 
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 10) {
+                    LazyVStack(spacing: 8) {
                         ForEach(Array(activeStreams.enumerated()), id: \.element.id) { idx, item in
                             let sid = item.stream.streamId
+                            let logo = item.stream.streamIcon.flatMap(URL.init(string:))
                             LiveChannelRow(
                                 index: idx + 1,
                                 name: item.stream.name,
-                                logoURL: item.stream.streamIcon.flatMap(URL.init(string:)),
+                                logoURL: logo,
                                 epg: epgService.snapshot(for: sid),
                                 isFavorite: favoritesStore.isFavorite(streamId: sid, type: "live"),
                                 isFocused: focusedRowId == item.id,
@@ -240,7 +268,14 @@ struct LiveTVTabView: View {
                                 },
                                 onToggleFavorite: {
                                     favoritesStore.toggle(playlistId: playlist.id, streamId: sid, type: "live")
-                                }
+                                },
+                                onMatchEPG: playlist.kind == .xtream ? {
+                                    epgMappingTarget = EPGChannelMappingTarget(
+                                        streamId: sid,
+                                        channelName: item.stream.name,
+                                        logoURL: logo
+                                    )
+                                } : nil
                             )
                             .focused($focusedRowId, equals: item.id)
                             .onAppear {
@@ -248,7 +283,7 @@ struct LiveTVTabView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 6)
                     .padding(.top, 4)
                     .padding(.bottom, 48)
                 }
@@ -256,50 +291,51 @@ struct LiveTVTabView: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 40)
-        .padding(.vertical, 24)
+        .padding(.horizontal, 36)
+        .padding(.vertical, 22)
     }
 
     // MARK: - Mode 2: Compact Card Grid (Smaller than UHF)
 
     private var compactGridBody: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            // Horizontal Category Filter Pills (UHF style)
+        VStack(alignment: .leading, spacing: 16) {
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
+                LazyHStack(spacing: 10) {
                     ForEach(sidebarCategories) { cat in
                         let isSelected = cat.id == effectiveCategoryId
                         let isFocused = focusedCategoryItem == cat.id
                         Button {
                             selectedCategoryId = cat.id
                         } label: {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 7) {
                                 if let icon = cat.icon {
                                     Image(systemName: icon)
-                                        .font(.system(size: 15, weight: .semibold))
+                                        .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(
                                             isFocused ? .black : (cat.id == Self.favoritesCategoryId ? .pink : .white)
                                         )
                                 }
                                 Text(cat.title)
-                                    .font(.system(size: 19, weight: isSelected ? .semibold : .medium))
+                                    .font(.system(size: 18, weight: isSelected ? .semibold : .medium))
                                     .foregroundStyle(isFocused ? .black : .white)
                                 Text("\(cat.count)")
-                                    .font(.system(size: 15).monospacedDigit())
-                                    .foregroundStyle(isFocused ? .black.opacity(0.6) : .white.opacity(0.55))
+                                    .font(.system(size: 14).monospacedDigit())
+                                    .foregroundStyle(isFocused ? .black.opacity(0.6) : .white.opacity(0.5))
                             }
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 10)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
                             .background(
                                 Capsule()
                                     .fill(
                                         isFocused
                                             ? Color.white
-                                            : (isSelected ? Color.white.opacity(0.24) : Color.white.opacity(0.09))
+                                            : (isSelected ? Color.white.opacity(0.22) : Color.white.opacity(0.08))
                                     )
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(AppleTVFlatButtonStyle())
+                        .scaleEffect(isFocused ? 1.04 : 1.0)
+                        .animation(.easeOut(duration: 0.13), value: isFocused)
                         .focused($focusedCategoryItem, equals: cat.id)
                     }
                 }
@@ -308,22 +344,21 @@ struct LiveTVTabView: View {
             }
             .focusSection()
 
-            // Slim EPG Now/Next Strip for focused card
             focusedEPGHeader
                 .padding(.horizontal, 48)
 
-            // High-density Compact Grid (208pt cards -> 5-6 columns)
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 208, maximum: 230), spacing: 26, alignment: .top)],
+                    columns: [GridItem(.adaptive(minimum: 208, maximum: 230), spacing: 24, alignment: .top)],
                     alignment: .leading,
-                    spacing: 28
+                    spacing: 26
                 ) {
                     ForEach(activeStreams) { item in
                         let sid = item.stream.streamId
+                        let logo = item.stream.streamIcon.flatMap(URL.init(string:))
                         CompactChannelCard(
                             title: item.stream.name,
-                            logoURL: item.stream.streamIcon.flatMap(URL.init(string:)),
+                            logoURL: logo,
                             epg: epgService.snapshot(for: sid),
                             isFavorite: favoritesStore.isFavorite(streamId: sid, type: "live"),
                             cardWidth: 208,
@@ -332,7 +367,14 @@ struct LiveTVTabView: View {
                             },
                             onToggleFavorite: {
                                 favoritesStore.toggle(playlistId: playlist.id, streamId: sid, type: "live")
-                            }
+                            },
+                            onMatchEPG: playlist.kind == .xtream ? {
+                                epgMappingTarget = EPGChannelMappingTarget(
+                                    streamId: sid,
+                                    channelName: item.stream.name,
+                                    logoURL: logo
+                                )
+                            } : nil
                         )
                         .focused($focusedRowId, equals: item.id)
                         .onAppear {
@@ -346,7 +388,7 @@ struct LiveTVTabView: View {
             }
             .focusSection()
         }
-        .padding(.top, 16)
+        .padding(.top, 14)
     }
 
     // MARK: - Focused Channel Now & Next EPG Summary Bar
@@ -357,18 +399,18 @@ struct LiveTVTabView: View {
             let sid = item.stream.streamId
             let epg = epgService.snapshot(for: sid)
 
-            HStack(spacing: 18) {
+            HStack(spacing: 16) {
                 ChannelLogoBadge(
                     url: item.stream.streamIcon.flatMap(URL.init(string:)),
-                    width: 60,
-                    height: 42,
+                    width: 56,
+                    height: 38,
                     cornerRadius: 10
                 )
 
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 10) {
                         Text(item.stream.name)
-                            .font(.system(size: 24, weight: .bold))
+                            .font(.system(size: 23, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
 
@@ -387,9 +429,9 @@ struct LiveTVTabView: View {
                     }
 
                     if let current = epg?.current {
-                        HStack(spacing: 14) {
+                        HStack(spacing: 12) {
                             Text(current.title)
-                                .font(.system(size: 19, weight: .medium))
+                                .font(.system(size: 18, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.92))
                                 .lineLimit(1)
 
@@ -397,7 +439,7 @@ struct LiveTVTabView: View {
                                 Text("·")
                                     .foregroundStyle(.white.opacity(0.4))
                                 Text("\(L("tv.epg.next_prefix")): \(next.title)")
-                                    .font(.system(size: 17))
+                                    .font(.system(size: 16))
                                     .foregroundStyle(.white.opacity(0.55))
                                     .lineLimit(1)
                             }
@@ -408,24 +450,24 @@ struct LiveTVTabView: View {
                             .padding(.top, 2)
                     } else {
                         Text(L("tv.epg.no_program"))
-                            .font(.system(size: 17))
+                            .font(.system(size: 16))
                             .foregroundStyle(.white.opacity(0.45))
                     }
                 }
 
                 Spacer()
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 16)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
             .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(.ultraThinMaterial)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .fill(Color.black.opacity(0.32))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
                     )
             )
@@ -470,7 +512,11 @@ struct LiveTVTabView: View {
             targetIndex = 0
         }
         guard !items.isEmpty else { return }
-        playingQueue = PlayableLiveQueue(items: items, startIndex: targetIndex)
+        playingQueue = PlayableLiveQueue(
+            items: items,
+            startIndex: targetIndex,
+            categoryId: effectiveCategoryId
+        )
     }
 }
 
@@ -478,6 +524,7 @@ struct PlayableLiveQueue: Identifiable {
     let id = UUID()
     let items: [PlayableItem]
     let startIndex: Int
+    var categoryId: String? = nil
 }
 
 struct PlayableChannel: Identifiable {

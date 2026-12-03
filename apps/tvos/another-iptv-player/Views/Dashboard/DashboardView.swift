@@ -102,6 +102,10 @@ struct DashboardView: View {
             epgService.configure(playlist: playlist)
             await favoritesStore.load(playlistId: playlist.id, force: true)
             await contentStore.loadPlaylist(playlist)
+            epgService.indexCatalog(liveStreams: contentStore.liveStreams)
+        }
+        .onChange(of: contentStore.liveStreams.count) { _, _ in
+            epgService.indexCatalog(liveStreams: contentStore.liveStreams)
         }
         .alert(L("loading.error.title"), isPresented: Binding(
             get: {

@@ -2,6 +2,19 @@ import Nuke
 import NukeUI
 import SwiftUI
 
+// MARK: - Zero-Chrome Apple TV Button Style
+
+/// Suppresses tvOS's oversized default `.plain` button padding & system halo so
+/// custom frosted rows, category pills, and circular player icons maintain exact
+/// spacing without overlapping neighbors on focus.
+struct AppleTVFlatButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 // MARK: - Shared Apple TV Compact Channel Visual Primitives
 
 /// Downsampled, crisp channel logo badge. Decodes giant provider PNGs into a
@@ -86,80 +99,81 @@ struct LiveChannelRow: View {
     let isFocused: Bool
     let action: () -> Void
     let onToggleFavorite: () -> Void
+    var onMatchEPG: (() -> Void)? = nil
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 16) {
+            HStack(spacing: 14) {
                 Text("\(index)")
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(isFocused ? Color.black.opacity(0.65) : .white.opacity(0.45))
-                    .frame(width: 44, alignment: .trailing)
+                    .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(isFocused ? Color.black.opacity(0.6) : .white.opacity(0.45))
+                    .frame(width: 40, alignment: .trailing)
 
-                ChannelLogoBadge(url: logoURL, width: 52, height: 36, cornerRadius: 8)
+                ChannelLogoBadge(url: logoURL, width: 48, height: 34, cornerRadius: 8)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
                         Text(name)
-                            .font(.system(size: 24, weight: .semibold))
+                            .font(.system(size: 22, weight: .semibold))
                             .foregroundStyle(isFocused ? .black : .white)
                             .lineLimit(1)
 
                         if isFavorite {
                             Image(systemName: "heart.fill")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(isFocused ? .red : .pink.opacity(0.9))
                         }
                     }
 
                     if let current = epg?.current {
                         Text(current.title)
-                            .font(.system(size: 18, weight: .regular))
+                            .font(.system(size: 17, weight: .regular))
                             .foregroundStyle(isFocused ? .black.opacity(0.72) : .white.opacity(0.62))
                             .lineLimit(1)
                     } else if let next = epg?.next {
                         Text("\(L("tv.epg.next_prefix")): \(next.title)")
-                            .font(.system(size: 17, weight: .regular))
-                            .foregroundStyle(isFocused ? .black.opacity(0.62) : .white.opacity(0.45))
+                            .font(.system(size: 16, weight: .regular))
+                            .foregroundStyle(isFocused ? .black.opacity(0.6) : .white.opacity(0.45))
                             .lineLimit(1)
                     }
                 }
 
-                Spacer(minLength: 16)
+                Spacer(minLength: 14)
 
                 if let current = epg?.current {
-                    VStack(alignment: .trailing, spacing: 6) {
+                    VStack(alignment: .trailing, spacing: 5) {
                         Text(current.timeRangeText)
-                            .font(.system(size: 16, weight: .medium).monospacedDigit())
+                            .font(.system(size: 15, weight: .medium).monospacedDigit())
                             .foregroundStyle(isFocused ? .black.opacity(0.65) : .white.opacity(0.55))
 
                         EPGProgressBar(
                             progress: current.progress(),
                             height: 4,
                             trackColor: isFocused ? .black.opacity(0.18) : .white.opacity(0.18),
-                            fillColor: isFocused ? .accentColor : .accentColor
+                            fillColor: .accentColor
                         )
-                        .frame(width: 110)
+                        .frame(width: 104)
                     }
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(isFocused ? Color.white : Color.white.opacity(0.06))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(
                         isFocused ? Color.white : Color.white.opacity(0.08),
                         lineWidth: isFocused ? 0 : 0.75
                     )
             )
         }
-        .buttonStyle(.plain)
-        .scaleEffect(isFocused ? 1.015 : 1.0)
-        .shadow(color: isFocused ? .black.opacity(0.35) : .clear, radius: 14, y: 6)
+        .buttonStyle(AppleTVFlatButtonStyle())
+        .scaleEffect(isFocused ? 1.012 : 1.0)
+        .shadow(color: isFocused ? .black.opacity(0.32) : .clear, radius: 12, y: 5)
         .animation(.easeOut(duration: 0.14), value: isFocused)
         .contextMenu {
             Button {
@@ -169,6 +183,11 @@ struct LiveChannelRow: View {
                     isFavorite ? L("favorites.remove") : L("favorites.add"),
                     systemImage: isFavorite ? "heart.slash" : "heart"
                 )
+            }
+            if let onMatchEPG {
+                Button(action: onMatchEPG) {
+                    Label(L("tv.epg.match_channel"), systemImage: "calendar.badge.clock")
+                }
             }
         }
     }
@@ -184,6 +203,7 @@ struct CompactChannelCard: View {
     var cardWidth: CGFloat = 208
     let action: () -> Void
     var onToggleFavorite: (() -> Void)? = nil
+    var onMatchEPG: (() -> Void)? = nil
 
     private var cardHeight: CGFloat { 92 }
 
@@ -280,6 +300,11 @@ struct CompactChannelCard: View {
                     )
                 }
             }
+            if let onMatchEPG {
+                Button(action: onMatchEPG) {
+                    Label(L("tv.epg.match_channel"), systemImage: "calendar.badge.clock")
+                }
+            }
         }
     }
 
@@ -287,6 +312,224 @@ struct CompactChannelCard: View {
         Image(systemName: "tv")
             .font(.system(size: 26, weight: .medium))
             .foregroundStyle(.white.opacity(0.32))
+    }
+}
+
+// MARK: - Manual EPG Channel Matcher Sheet
+
+struct EPGChannelMappingTarget: Identifiable, Hashable {
+    let streamId: Int
+    let channelName: String
+    let logoURL: URL?
+    var id: Int { streamId }
+}
+
+struct EPGChannelMappingSheet: View {
+    let target: EPGChannelMappingTarget
+    let onClose: () -> Void
+
+    @ObservedObject private var epgService = TVEPGService.shared
+    @ObservedObject private var mappingStore = TVEPGMappingStore.shared
+
+    @State private var searchQuery: String = ""
+    @FocusState private var focusedCandidateId: Int?
+
+    private var currentMappedSource: DBLiveStream? {
+        _ = mappingStore.version
+        return epgService.manualSourceStream(for: target.streamId)
+    }
+
+    private var suggested: [DBLiveStream] {
+        epgService.suggestedCandidates(for: target.channelName, limit: 10)
+    }
+
+    private var filteredAll: [DBLiveStream] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let all = epgService.epgCandidateStreams
+        if q.isEmpty {
+            return Array(all.prefix(80))
+        }
+        let lowered = q.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+        let matches = all.filter { stream in
+            let n = stream.name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+            let e = (stream.epgChannelId ?? "").lowercased()
+            return n.contains(lowered) || e.contains(lowered)
+        }
+        return Array(matches.prefix(80))
+    }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.06, green: 0.07, blue: 0.11),
+                    Color(red: 0.03, green: 0.03, blue: 0.05),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 24) {
+                // Header
+                HStack(spacing: 18) {
+                    ChannelLogoBadge(url: target.logoURL, width: 58, height: 40, cornerRadius: 10)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L("tv.epg.match_title"))
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.6))
+                        Text(target.channelName)
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+
+                    if let mapped = currentMappedSource {
+                        Button {
+                            epgService.clearManualMapping(streamId: target.streamId)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "xmark.circle.fill")
+                                Text("\(L("tv.epg.clear_match")) (\(mapped.name))")
+                                    .lineLimit(1)
+                            }
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(Color.red.opacity(0.45), in: Capsule())
+                        }
+                        .buttonStyle(AppleTVFlatButtonStyle())
+                    }
+
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 52, height: 52)
+                            .background(Color.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(AppleTVFlatButtonStyle())
+                }
+
+                // Search bar
+                HStack(spacing: 12) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.white.opacity(0.55))
+                    TextField(L("tv.epg.match_search_placeholder"), text: $searchQuery)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 26) {
+                        if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !suggested.isEmpty {
+                            candidateSection(title: L("tv.epg.match_suggested"), items: suggested)
+                        }
+
+                        if filteredAll.isEmpty {
+                            Text(L("tv.epg.match_none_found"))
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, minHeight: 220)
+                        } else {
+                            candidateSection(title: L("tv.epg.match_all"), items: filteredAll)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+            .padding(.horizontal, 80)
+            .padding(.vertical, 52)
+        }
+        .onExitCommand { onClose() }
+    }
+
+    private func candidateSection(title: String, items: [DBLiveStream]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.65))
+
+            LazyVStack(spacing: 8) {
+                ForEach(items) { cand in
+                    let isFocused = focusedCandidateId == cand.streamId
+                    let isSelected = currentMappedSource?.streamId == cand.streamId
+                    let previewEPG = epgService.snapshot(for: cand.streamId)
+
+                    Button {
+                        epgService.applyManualMapping(streamId: target.streamId, sourceStreamId: cand.streamId)
+                        onClose()
+                    } label: {
+                        HStack(spacing: 14) {
+                            ChannelLogoBadge(
+                                url: cand.streamIcon.flatMap(URL.init(string:)),
+                                width: 46,
+                                height: 32,
+                                cornerRadius: 7
+                            )
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 10) {
+                                    Text(cand.name)
+                                        .font(.system(size: 20, weight: .semibold))
+                                        .foregroundStyle(isFocused ? .black : .white)
+                                        .lineLimit(1)
+
+                                    if let epgId = cand.epgChannelId, !epgId.isEmpty {
+                                        Text(epgId)
+                                            .font(.system(size: 14, weight: .medium).monospaced())
+                                            .foregroundStyle(isFocused ? .black.opacity(0.6) : .white.opacity(0.5))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 2)
+                                            .background(
+                                                (isFocused ? Color.black.opacity(0.10) : Color.white.opacity(0.10)),
+                                                in: Capsule()
+                                            )
+                                            .lineLimit(1)
+                                    }
+                                }
+
+                                if let current = previewEPG?.current {
+                                    Text("\(current.title)  (\(current.timeRangeText))")
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(isFocused ? .black.opacity(0.72) : .white.opacity(0.62))
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            Spacer(minLength: 12)
+
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 22, weight: .semibold))
+                                    .foregroundStyle(isFocused ? .black : Color.accentColor)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(
+                                    isFocused
+                                        ? Color.white
+                                        : (isSelected ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.06))
+                                )
+                        )
+                    }
+                    .buttonStyle(AppleTVFlatButtonStyle())
+                    .focused($focusedCandidateId, equals: cand.streamId)
+                    .onAppear {
+                        epgService.requestIfNeeded(streamId: cand.streamId)
+                    }
+                }
+            }
+        }
     }
 }
 

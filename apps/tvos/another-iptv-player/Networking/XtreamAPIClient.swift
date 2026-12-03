@@ -295,20 +295,113 @@ nonisolated struct TVEPGSnapshot: Equatable, Sendable {
     var isEmpty: Bool { current == nil && next == nil }
 }
 
+/// Persistent per-playlist manual EPG channel overrides (`targetStreamId -> sourceStreamId`).
+@MainActor
+final class TVEPGMappingStore: ObservableObject {
+    static let shared = TVEPGMappingStore()
+
+    @Published private(set) var version: Int = 0
+    private let defaults = UserDefaults.standard
+
+    private func storageKey(for playlistId: UUID) -> String {
+        "tv_epg_channel_mappings.\(playlistId.uuidString)"
+    }
+
+    func mappings(for playlistId: UUID) -> [Int: Int] {
+        guard let raw = defaults.dictionary(forKey: storageKey(for: playlistId)) as? [String: Int] else {
+            return [:]
+        }
+        var out: [Int: Int] = [:]
+        out.reserveCapacity(raw.count)
+        for (k, v) in raw {
+            if let keyInt = Int(k) { out[keyInt] = v }
+        }
+        return out
+    }
+
+    func mappedSource(playlistId: UUID, for streamId: Int) -> Int? {
+        mappings(for: playlistId)[streamId]
+    }
+
+    func setMapping(playlistId: UUID, streamId: Int, sourceStreamId: Int) {
+        var dict = (defaults.dictionary(forKey: storageKey(for: playlistId)) as? [String: Int]) ?? [:]
+        dict[String(streamId)] = sourceStreamId
+        defaults.set(dict, forKey: storageKey(for: playlistId))
+        version &+= 1
+    }
+
+    func clearMapping(playlistId: UUID, streamId: Int) {
+        var dict = (defaults.dictionary(forKey: storageKey(for: playlistId)) as? [String: Int]) ?? [:]
+        guard dict.removeValue(forKey: String(streamId)) != nil else { return }
+        defaults.set(dict, forKey: storageKey(for: playlistId))
+        version &+= 1
+    }
+}
+
+/// Normalizes IPTV channel names so variants like "TR: BEIN SPORTS 1 4K RAW" and
+/// "beIN Sports 1 HD" match cleanly for automatic & suggested EPG matching.
+nonisolated enum TVEPGNameNormalizer {
+    private static let noiseTokens: Set<String> = [
+        "tr", "tur", "turkey", "uk", "us", "usa", "en", "de", "fr", "es", "it", "nl", "ar",
+        "4k", "uhd", "fhd", "hd", "sd", "hevc", "h265", "h264", "raw", "vip", "ultra",
+        "50fps", "60fps", "25fps", "backup", "yedek", "alt", "new", "yeni", "low", "high",
+        "hq", "lq", "fullhd", "1080p", "720p", "2160p", "hdr", "dolby", "atmos",
+    ]
+
+    static func normalize(_ raw: String) -> String {
+        let folded = raw
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "tr_TR"))
+            .lowercased()
+        // Replace punctuation/separators with spaces
+        var cleaned = ""
+        cleaned.reserveCapacity(folded.count)
+        for ch in folded {
+            if ch.isLetter || ch.isNumber {
+                cleaned.append(ch)
+            } else {
+                cleaned.append(" ")
+            }
+        }
+        let tokens = cleaned
+            .split(separator: " ")
+            .map(String.init)
+            .filter { !$0.isEmpty && !noiseTokens.contains($0) }
+        return tokens.joined(separator: " ")
+    }
+
+    static func similarityScore(target: String, candidate: String) -> Int {
+        let a = normalize(target)
+        let b = normalize(candidate)
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        if a == b { return 1000 }
+        if b.contains(a) || a.contains(b) { return 700 - abs(a.count - b.count) * 4 }
+        let aTokens = Set(a.split(separator: " ").map(String.init))
+        let bTokens = Set(b.split(separator: " ").map(String.init))
+        let overlap = aTokens.intersection(bTokens).count
+        guard overlap > 0 else { return 0 }
+        return overlap * 180 - abs(aTokens.count - bTokens.count) * 20
+    }
+}
+
 /// Fast, non-blocking, rate-limited short-EPG cache for Apple TV.
-/// Fetches `get_short_epg` lazily for visible/focused/playing channels without
-/// ever blocking app startup or slowing down channel switching.
+/// Supports automatic sibling channel fallback for unmapped 4K/HD/RAW duplicates
+/// AND persistent manual EPG channel matching via `TVEPGMappingStore`.
 @MainActor
 final class TVEPGService: ObservableObject {
     static let shared = TVEPGService()
 
     @Published private(set) var snapshots: [Int: TVEPGSnapshot] = [:]
 
-    private var activePlaylist: Playlist?
+    private(set) var activePlaylist: Playlist?
     private var inFlight: Set<Int> = []
     private var pendingQueue: [Int] = []
     private var activeWorkers = 0
     private let maxConcurrentRequests = 4
+
+    /// Catalog indices built once when live streams load so EPG fallback & suggestions are O(1)/instant.
+    private var streamsById: [Int: DBLiveStream] = [:]
+    private var epgEnabledByNormalizedName: [String: [DBLiveStream]] = [:]
+    private(set) var epgCandidateStreams: [DBLiveStream] = []
 
     private let hitTTL: TimeInterval = 600   // 10 min
     private let missTTL: TimeInterval = 180  // 3 min
@@ -327,13 +420,105 @@ final class TVEPGService: ObservableObject {
         snapshots.removeAll()
         inFlight.removeAll()
         pendingQueue.removeAll()
+        streamsById.removeAll()
+        epgEnabledByNormalizedName.removeAll()
+        epgCandidateStreams.removeAll()
+    }
+
+    /// Indexes loaded live streams so unmapped channels can automatically borrow EPG
+    /// from an EPG-enabled sibling (e.g. `TRT 1 4K` -> `TRT 1 HD`) and the manual
+    /// EPG matcher can rank candidate EPG channels instantaneously.
+    func indexCatalog(liveStreams: [LiveStreamWithCategory]) {
+        var byId: [Int: DBLiveStream] = [:]
+        byId.reserveCapacity(liveStreams.count)
+
+        var byNorm: [String: [DBLiveStream]] = [:]
+        var seenEpgIds: Set<String> = []
+        var uniqueCandidates: [DBLiveStream] = []
+
+        for entry in liveStreams {
+            let s = entry.stream
+            byId[s.streamId] = s
+
+            let epgId = (s.epgChannelId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !epgId.isEmpty else { continue }
+
+            let norm = TVEPGNameNormalizer.normalize(s.name)
+            if !norm.isEmpty {
+                byNorm[norm, default: []].append(s)
+            }
+            let dedupKey = epgId.lowercased()
+            if seenEpgIds.insert(dedupKey).inserted {
+                uniqueCandidates.append(s)
+            }
+        }
+
+        streamsById = byId
+        epgEnabledByNormalizedName = byNorm
+        epgCandidateStreams = uniqueCandidates
+    }
+
+    func resolvedSourceStreamId(for streamId: Int) -> Int {
+        if let pid = activePlaylist?.id,
+           let manual = TVEPGMappingStore.shared.mappedSource(playlistId: pid, for: streamId) {
+            return manual
+        }
+        if let stream = streamsById[streamId] {
+            let ownEpg = (stream.epgChannelId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ownEpg.isEmpty {
+                return streamId
+            }
+            let norm = TVEPGNameNormalizer.normalize(stream.name)
+            if !norm.isEmpty, let sibling = epgEnabledByNormalizedName[norm]?.first {
+                return sibling.streamId
+            }
+        }
+        return streamId
+    }
+
+    func manualSourceStream(for streamId: Int) -> DBLiveStream? {
+        guard let pid = activePlaylist?.id,
+              let mappedId = TVEPGMappingStore.shared.mappedSource(playlistId: pid, for: streamId) else {
+            return nil
+        }
+        return streamsById[mappedId]
+    }
+
+    func applyManualMapping(streamId: Int, sourceStreamId: Int) {
+        guard let pid = activePlaylist?.id else { return }
+        TVEPGMappingStore.shared.setMapping(playlistId: pid, streamId: streamId, sourceStreamId: sourceStreamId)
+        snapshots.removeValue(forKey: streamId)
+        requestIfNeeded(streamId: sourceStreamId, force: true)
+    }
+
+    func clearManualMapping(streamId: Int) {
+        guard let pid = activePlaylist?.id else { return }
+        TVEPGMappingStore.shared.clearMapping(playlistId: pid, streamId: streamId)
+        snapshots.removeValue(forKey: streamId)
+        requestIfNeeded(streamId: streamId, force: true)
+    }
+
+    func suggestedCandidates(for channelName: String, limit: Int = 12) -> [DBLiveStream] {
+        let scored: [(DBLiveStream, Int)] = epgCandidateStreams.compactMap { cand in
+            let s1 = TVEPGNameNormalizer.similarityScore(target: channelName, candidate: cand.name)
+            let s2 = cand.epgChannelId.map {
+                TVEPGNameNormalizer.similarityScore(target: channelName, candidate: $0)
+            } ?? 0
+            let best = max(s1, s2)
+            return best >= 180 ? (cand, best) : nil
+        }
+        return scored
+            .sorted { $0.1 > $1.1 }
+            .prefix(limit)
+            .map(\.0)
     }
 
     func snapshot(for streamId: Int) -> TVEPGSnapshot? {
-        guard let snap = snapshots[streamId] else { return nil }
+        let sourceId = resolvedSourceStreamId(for: streamId)
+        let snap = snapshots[sourceId] ?? snapshots[streamId]
+        guard let snap else { return nil }
         let now = Date()
         if let current = snap.current, now > current.end {
-            // Current program ended; promote next if it's now active and refresh in background.
             requestIfNeeded(streamId: streamId, force: true)
             if let next = snap.next, now >= next.start && now <= next.end {
                 return TVEPGSnapshot(current: next, next: nil, fetchedAt: snap.fetchedAt)
@@ -344,7 +529,9 @@ final class TVEPGService: ObservableObject {
 
     func requestIfNeeded(streamId: Int, force: Bool = false) {
         guard let playlist = activePlaylist, playlist.kind == .xtream else { return }
-        if !force, let existing = snapshots[streamId] {
+        let fetchId = resolvedSourceStreamId(for: streamId)
+
+        if !force, let existing = snapshots[fetchId] {
             let ttl = existing.isEmpty ? missTTL : hitTTL
             if Date().timeIntervalSince(existing.fetchedAt) < ttl {
                 if let current = existing.current, Date() > current.end {
@@ -354,10 +541,9 @@ final class TVEPGService: ObservableObject {
                 }
             }
         }
-        guard !inFlight.contains(streamId) else { return }
-        if !pendingQueue.contains(streamId) {
-            pendingQueue.append(streamId)
-            // Keep queue bounded so rapid scrolling never creates a stale backlog.
+        guard !inFlight.contains(fetchId) else { return }
+        if !pendingQueue.contains(fetchId) {
+            pendingQueue.append(fetchId)
             if pendingQueue.count > 40 {
                 pendingQueue.removeFirst(pendingQueue.count - 40)
             }
@@ -371,23 +557,41 @@ final class TVEPGService: ObservableObject {
         }
     }
 
+    private func alternateSiblingStreamId(for streamId: Int) -> Int? {
+        guard let stream = streamsById[streamId] else { return nil }
+        let norm = TVEPGNameNormalizer.normalize(stream.name)
+        guard !norm.isEmpty, let siblings = epgEnabledByNormalizedName[norm] else { return nil }
+        let ownEpg = (stream.epgChannelId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return siblings.first { cand in
+            cand.streamId != streamId &&
+            (cand.epgChannelId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != ownEpg
+        }?.streamId
+    }
+
     private func drainQueue() {
         guard let playlist = activePlaylist, playlist.kind == .xtream else {
             pendingQueue.removeAll()
             return
         }
         while activeWorkers < maxConcurrentRequests, !pendingQueue.isEmpty {
-            // LIFO: prioritize the most recently visible/focused channel for instant UI feel.
             let streamId = pendingQueue.removeLast()
             guard !inFlight.contains(streamId) else { continue }
             inFlight.insert(streamId)
             activeWorkers += 1
 
             let targetPlaylistId = playlist.id
+            let altSiblingId = alternateSiblingStreamId(for: streamId)
             let client = XtreamAPIClient(playlist: playlist, urlSession: epgSession)
 
             Task { [weak self] in
-                let result = await Self.fetchSnapshot(client: client, streamId: streamId)
+                var result = await Self.fetchSnapshot(client: client, streamId: streamId)
+                // If primary stream had no short EPG, try one alternate EPG-enabled sibling automatically.
+                if result.isEmpty, let altSiblingId {
+                    let altResult = await Self.fetchSnapshot(client: client, streamId: altSiblingId)
+                    if !altResult.isEmpty {
+                        result = altResult
+                    }
+                }
                 guard let self else { return }
                 self.activeWorkers -= 1
                 self.inFlight.remove(streamId)

@@ -435,7 +435,7 @@
 "settings.continue_watching_exclusions.all_section" = "Diğer Kategoriler";
 "category.uncategorized" = "Kategorisiz";
 "tv.player.channel_list" = "Kanal Listesi";
-"tv.player.remote_hint" = "↑ Sonraki Kanal  ·  ↓ Önceki Kanal  ·  ←/→ Kanal Listesi  ·  Seç Kontroller";
+"tv.player.remote_hint" = "↑/↓ Kanal  ·  → Kanallar  ·  ← Kategoriler  ·  Basılı Tut: Menü";
 "tv.tab.home" = "Ana Sayfa";
 "tv.home.favorite_channels" = "Favori Kanallar";
 "tv.home.favorite_movies" = "Favori Filmler";
@@ -450,4 +450,12 @@
 "tv.live.recent" = "Son İzlenenler";
 "tv.epg.next_prefix" = "Sonraki";
 "tv.epg.no_program" = "Program bilgisi yok";
+"tv.epg.match_channel" = "EPG Kanalı Eşleştir";
+"tv.epg.clear_match" = "EPG Eşleştirmeyi Kaldır";
+"tv.epg.match_title" = "Yayın Akışı (EPG) Eşleştir";
+"tv.epg.match_search_placeholder" = "EPG kanalı ara (örn. TRT 1, beIN, DMAX)...";
+"tv.epg.match_suggested" = "Önerilen Eşleşmeler";
+"tv.epg.match_all" = "EPG Destekli Kanallar";
+"tv.epg.match_current_source" = "Eşleşen EPG Kaynağı";
+"tv.epg.match_none_found" = "Eşleşecek EPG kanalı bulunamadı";
 "tv.favorites.hint" = "Bir kanal, film veya dizinin üzerinde basılı tutarak favorilere ekleyebilirsin.";

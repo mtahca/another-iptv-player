@@ -5,9 +5,11 @@ import GRDB
 
 private enum PlayerControl: Hashable {
     case surface
+    case categoryList
     case channelList
     case previous
     case next
+    case epgMatch
     case stats
     case settings
     case scrubber
@@ -38,13 +40,22 @@ struct PlayableItem: Identifiable, Hashable {
 }
 
 struct PlayerView: View {
-    let items: [PlayableItem]
-
     @StateObject private var player = MPVPlayer()
     @ObservedObject private var epgService = TVEPGService.shared
+    @ObservedObject private var epgMappingStore = TVEPGMappingStore.shared
+    @ObservedObject private var contentStore = PlaylistContentStore.shared
+    @ObservedObject private var favoritesStore = TVFavoritesStore.shared
     @Environment(\.dismiss) private var dismiss
 
+    @State private var items: [PlayableItem]
     @State private var currentIndex: Int
+    @State private var activeCategoryId: String?
+    /// When the user picks a different category from `LiveCategoryDrawer`, we preview its
+    /// channels in `LiveChannelDrawer` without interrupting current playback until they
+    /// select a channel from that category.
+    @State private var drawerCategoryId: String?
+    @State private var drawerItems: [PlayableItem]?
+
     @State private var controlsVisible = false
     @State private var zapperBannerVisible = false
     @State private var hideTask: Task<Void, Never>?
@@ -52,27 +63,32 @@ struct PlayerView: View {
     @State private var showDebug = false
     @State private var showSettings = false
     @State private var showChannelList = false
+    @State private var showCategoryList = false
+    @State private var epgMappingTarget: EPGChannelMappingTarget?
     @State private var hasAppliedTrackPreferences = false
 
     @State private var saveHistoryTimer: Timer?
 
     @FocusState private var focusedControl: PlayerControl?
 
-    init(items: [PlayableItem], startIndex: Int = 0) {
+    init(items: [PlayableItem], startIndex: Int = 0, activeCategoryId: String? = nil) {
         precondition(!items.isEmpty, "PlayerView requires at least one item")
-        self.items = items
+        self._items = State(initialValue: items)
         self._currentIndex = State(initialValue: max(0, min(startIndex, items.count - 1)))
+        self._activeCategoryId = State(initialValue: activeCategoryId)
     }
 
     init(url: URL, title: String?) {
-        self.items = [PlayableItem(url: url, title: title ?? "")]
+        self._items = State(initialValue: [PlayableItem(url: url, title: title ?? "")])
         self._currentIndex = State(initialValue: 0)
+        self._activeCategoryId = State(initialValue: nil)
     }
 
     init(url: URL, title: String?, historyTags: WatchHistoryTags?, resumeTimeMs: Int? = nil) {
-        self.items = [PlayableItem(url: url, title: title ?? "",
-                                   historyTags: historyTags, resumeTimeMs: resumeTimeMs)]
+        self._items = State(initialValue: [PlayableItem(url: url, title: title ?? "",
+                                                        historyTags: historyTags, resumeTimeMs: resumeTimeMs)])
         self._currentIndex = State(initialValue: 0)
+        self._activeCategoryId = State(initialValue: nil)
     }
 
     private var currentItem: PlayableItem { items[currentIndex] }
@@ -82,15 +98,19 @@ struct PlayerView: View {
         return Int(raw)
     }
     private var currentEPG: TVEPGSnapshot? {
+        let _ = epgMappingStore.version
         guard let sid = currentLiveStreamId else { return nil }
         return epgService.snapshot(for: sid)
     }
     private var canGoPrevious: Bool { currentIndex > 0 }
     private var canGoNext: Bool { currentIndex < items.count - 1 }
     private var hasMultipleItems: Bool { items.count > 1 }
+    private var hasLiveCategories: Bool {
+        isLiveStream && (!contentStore.liveCategories.isEmpty || !contentStore.liveStreams.isEmpty)
+    }
 
     private let autoHideSeconds: UInt64 = 5
-    private let zapperHideSeconds: UInt64 = 3
+    private let zapperHideSeconds: UInt64 = 4
     private let seekStepSeconds: TimeInterval = 10
 
     var body: some View {
@@ -106,15 +126,18 @@ struct PlayerView: View {
             .ignoresSafeArea()
 
             // Fullscreen Siri Remote focus receiver (clickpad + touch surface swipes).
-            // Active whenever controls, channel drawer, and settings are hidden so
-            // Up/Down live channel zapping works instantly with zero focus interference.
-            if !controlsVisible && !showChannelList && !showSettings {
+            // Active whenever controls, drawers, and modals are hidden so Up/Down zapping,
+            // Left=Categories, Right=Channels, Tap=Info, Hold=Menu work cleanly.
+            if !controlsVisible && !showChannelList && !showCategoryList && !showSettings && epgMappingTarget == nil {
                 Color.clear
                     .contentShape(Rectangle())
                     .focusable(true)
                     .focused($focusedControl, equals: .surface)
                     .onMoveCommand { direction in
                         handleFullscreenMove(direction)
+                    }
+                    .onLongPressGesture(minimumDuration: 0.45) {
+                        handleFullscreenLongPress()
                     }
                     .onTapGesture {
                         handleFullscreenSelect()
@@ -126,31 +149,69 @@ struct PlayerView: View {
             }
 
             // Lightweight live channel zapper HUD (doesn't steal focus while zapping)
-            if isLiveStream && zapperBannerVisible && !controlsVisible && !showChannelList {
+            if isLiveStream && zapperBannerVisible && !controlsVisible && !showChannelList && !showCategoryList {
                 liveZapperBanner
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .allowsHitTesting(false)
             }
 
-            if controlsVisible && !showChannelList {
+            if controlsVisible && !showChannelList && !showCategoryList {
                 controlsOverlay
                     .transition(.opacity)
             }
 
+            if showCategoryList {
+                LiveCategoryDrawer(
+                    activeCategoryId: drawerCategoryId ?? activeCategoryId,
+                    onSelectCategory: { categoryId in
+                        openChannelsForCategory(categoryId)
+                    },
+                    onClose: {
+                        showCategoryList = false
+                        restoreFullscreenFocus()
+                    }
+                )
+                .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+
             if showChannelList {
+                let displayItems = drawerItems ?? items
+                let displayCategoryTitle = categoryTitle(for: drawerCategoryId ?? activeCategoryId)
+                let matchingIndex: Int = {
+                    if let currentSid = currentItem.historyTags?.streamId,
+                       let idx = displayItems.firstIndex(where: { $0.historyTags?.streamId == currentSid }) {
+                        return idx
+                    }
+                    return drawerItems == nil ? currentIndex : 0
+                }()
+
                 LiveChannelDrawer(
-                    items: items,
-                    currentIndex: currentIndex,
+                    title: displayCategoryTitle,
+                    items: displayItems,
+                    currentIndex: matchingIndex,
+                    isCurrentPlayingQueue: drawerItems == nil,
                     onSelect: { idx in
                         showChannelList = false
-                        if idx != currentIndex {
+                        if let newItems = drawerItems {
+                            items = newItems
+                            activeCategoryId = drawerCategoryId
+                            drawerItems = nil
+                            drawerCategoryId = nil
+                            load(index: idx, showFullControls: false)
+                        } else if idx != currentIndex {
                             load(index: idx, showFullControls: false)
                         } else {
                             restoreFullscreenFocus()
                         }
                     },
+                    onOpenCategories: hasLiveCategories ? {
+                        showChannelList = false
+                        showCategoryList = true
+                    } : nil,
                     onClose: {
                         showChannelList = false
+                        drawerItems = nil
+                        drawerCategoryId = nil
                         restoreFullscreenFocus()
                     }
                 )
@@ -160,6 +221,7 @@ struct PlayerView: View {
         .animation(.easeInOut(duration: 0.22), value: controlsVisible)
         .animation(.easeInOut(duration: 0.22), value: zapperBannerVisible)
         .animation(.easeInOut(duration: 0.22), value: showChannelList)
+        .animation(.easeInOut(duration: 0.22), value: showCategoryList)
         .fullScreenCover(isPresented: $showSettings, onDismiss: {
             if controlsVisible {
                 focusedControl = .settings
@@ -173,6 +235,18 @@ struct PlayerView: View {
                 showDebug: $showDebug,
                 onClose: { showSettings = false }
             )
+        }
+        .fullScreenCover(item: $epgMappingTarget, onDismiss: {
+            if controlsVisible {
+                focusedControl = .epgMatch
+                presentControls()
+            } else {
+                restoreFullscreenFocus()
+            }
+        }) { target in
+            EPGChannelMappingSheet(target: target) {
+                epgMappingTarget = nil
+            }
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
@@ -204,10 +278,19 @@ struct PlayerView: View {
         .onExitCommand {
             if showChannelList {
                 showChannelList = false
+                drawerItems = nil
+                drawerCategoryId = nil
+                restoreFullscreenFocus()
+            } else if showCategoryList {
+                showCategoryList = false
                 restoreFullscreenFocus()
             } else if controlsVisible {
                 withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = false }
                 hideTask?.cancel()
+                restoreFullscreenFocus()
+            } else if zapperBannerVisible {
+                zapperHideTask?.cancel()
+                withAnimation(.easeInOut(duration: 0.2)) { zapperBannerVisible = false }
                 restoreFullscreenFocus()
             } else {
                 dismiss()
@@ -240,22 +323,35 @@ struct PlayerView: View {
         if isLiveStream {
             switch direction {
             case .up:
-                // Channel + (Sonraki kanal)
                 if canGoNext {
                     playNext(showFullControls: false)
                 } else {
                     showZapperBanner()
                 }
             case .down:
-                // Channel - (Önceki kanal)
                 if canGoPrevious {
                     playPrevious(showFullControls: false)
                 } else {
                     showZapperBanner()
                 }
-            case .left, .right:
-                // Open channel list drawer if we have a channel queue; otherwise show controls.
-                if hasMultipleItems {
+            case .right:
+                // Right arrow -> Selected category's channel list
+                if hasMultipleItems || hasLiveCategories {
+                    zapperHideTask?.cancel()
+                    zapperBannerVisible = false
+                    drawerItems = nil
+                    drawerCategoryId = nil
+                    showChannelList = true
+                } else {
+                    presentControls()
+                }
+            case .left:
+                // Left arrow -> Category list drawer
+                if hasLiveCategories {
+                    zapperHideTask?.cancel()
+                    zapperBannerVisible = false
+                    showCategoryList = true
+                } else if hasMultipleItems {
                     zapperHideTask?.cancel()
                     zapperBannerVisible = false
                     showChannelList = true
@@ -281,16 +377,87 @@ struct PlayerView: View {
 
     private func handleFullscreenSelect() {
         if isLiveStream {
-            presentControls()
+            // Short tap on Select toggles the bottom channel & EPG info banner.
+            if zapperBannerVisible {
+                zapperHideTask?.cancel()
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    zapperBannerVisible = false
+                }
+            } else {
+                showZapperBanner()
+            }
         } else {
             player.togglePause()
             presentControls()
         }
     }
 
+    private func handleFullscreenLongPress() {
+        // Hold Select -> reveal top-right action icons & full controls overlay.
+        presentControls()
+    }
+
+    private func categoryTitle(for categoryId: String?) -> String {
+        guard let categoryId else { return L("tv.player.channel_list") }
+        if categoryId == LiveTVTabView.favoritesCategoryId {
+            return L("favorites.title")
+        }
+        if categoryId == LiveTVTabView.allCategoryId {
+            return L("category.all_live")
+        }
+        return contentStore.liveCategories.first(where: { $0.id == categoryId })?.name ?? L("tv.player.channel_list")
+    }
+
+    private func openChannelsForCategory(_ categoryId: String) {
+        guard let playlist = epgService.activePlaylist else {
+            showCategoryList = false
+            showChannelList = true
+            return
+        }
+        let streams: [DBLiveStream]
+        if categoryId == LiveTVTabView.favoritesCategoryId {
+            streams = contentStore.liveStreams
+                .filter { favoritesStore.liveIds.contains($0.stream.streamId) }
+                .map(\.stream)
+        } else if categoryId == LiveTVTabView.allCategoryId {
+            streams = contentStore.liveStreams.map(\.stream)
+        } else {
+            streams = (contentStore.liveStreamsByCategoryId[categoryId] ?? []).map(\.stream)
+        }
+
+        let built: [PlayableItem] = streams.compactMap { stream in
+            guard let url = XtreamURLBuilder.liveStream(playlist: playlist, stream: stream) else { return nil }
+            let tags = WatchHistoryTags(
+                playlistId: playlist.id,
+                streamId: String(stream.streamId),
+                type: "live",
+                seriesId: nil,
+                title: stream.name,
+                secondaryTitle: nil,
+                imageURL: stream.streamIcon,
+                containerExtension: nil
+            )
+            return PlayableItem(url: url, title: stream.name, historyTags: tags, resumeTimeMs: nil)
+        }
+
+        showCategoryList = false
+        guard !built.isEmpty else {
+            restoreFullscreenFocus()
+            return
+        }
+        if categoryId == activeCategoryId {
+            drawerItems = nil
+            drawerCategoryId = nil
+        } else {
+            drawerItems = built
+            drawerCategoryId = categoryId
+        }
+        showChannelList = true
+    }
+
     private func restoreFullscreenFocus() {
         DispatchQueue.main.async {
-            if !controlsVisible && !showChannelList && !showSettings {
+            if !controlsVisible && !showChannelList && !showCategoryList && !showSettings && epgMappingTarget == nil {
                 focusedControl = .surface
             }
         }
@@ -536,11 +703,12 @@ struct PlayerView: View {
                             EPGProgressBar(progress: current.progress(), height: 4)
                                 .frame(maxWidth: 460)
                         }
-                    } else if hasMultipleItems {
-                        Text(L("tv.player.remote_hint"))
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.7))
                     }
+
+                    Text(L("tv.player.remote_hint"))
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(.top, 2)
                 }
                 Spacer()
             }
@@ -636,50 +804,82 @@ struct PlayerView: View {
                 if showDebug {
                     debugPanel
                 }
-                if isLiveStream && hasMultipleItems {
+                HStack(spacing: 16) {
+                    if hasLiveCategories {
+                        circleIconButton(
+                            systemName: "folder",
+                            isEnabled: true,
+                            focusTag: .categoryList,
+                            action: {
+                                hideTask?.cancel()
+                                controlsVisible = false
+                                showCategoryList = true
+                            }
+                        )
+                    }
+                    if isLiveStream && hasMultipleItems {
+                        circleIconButton(
+                            systemName: "list.bullet",
+                            isEnabled: true,
+                            focusTag: .channelList,
+                            action: {
+                                hideTask?.cancel()
+                                controlsVisible = false
+                                drawerItems = nil
+                                drawerCategoryId = nil
+                                showChannelList = true
+                            }
+                        )
+                    }
+                    if hasMultipleItems {
+                        circleIconButton(
+                            systemName: "backward.end.fill",
+                            isEnabled: canGoPrevious,
+                            focusTag: .previous,
+                            action: { playPrevious(showFullControls: true) }
+                        )
+                        circleIconButton(
+                            systemName: "forward.end.fill",
+                            isEnabled: canGoNext,
+                            focusTag: .next,
+                            action: { playNext(showFullControls: true) }
+                        )
+                    }
+                    if let sid = currentLiveStreamId, epgService.activePlaylist?.kind == .xtream {
+                        circleIconButton(
+                            systemName: "calendar.badge.clock",
+                            isEnabled: true,
+                            focusTag: .epgMatch,
+                            action: {
+                                hideTask?.cancel()
+                                epgMappingTarget = EPGChannelMappingTarget(
+                                    streamId: sid,
+                                    channelName: currentItem.title,
+                                    logoURL: currentItem.historyTags?.imageURL.flatMap(URL.init(string:))
+                                )
+                            }
+                        )
+                    }
                     circleIconButton(
-                        systemName: "list.bullet",
+                        systemName: "info.circle",
                         isEnabled: true,
-                        focusTag: .channelList,
+                        focusTag: .stats,
                         action: {
+                            showDebug.toggle()
+                            scheduleAutoHide()
+                        }
+                    )
+                    circleIconButton(
+                        systemName: "gearshape.fill",
+                        isEnabled: true,
+                        focusTag: .settings,
+                        action: {
+                            showSettings = true
                             hideTask?.cancel()
-                            controlsVisible = false
-                            showChannelList = true
                         }
                     )
                 }
-                if hasMultipleItems {
-                    circleIconButton(
-                        systemName: "backward.end.fill",
-                        isEnabled: canGoPrevious,
-                        focusTag: .previous,
-                        action: { playPrevious(showFullControls: true) }
-                    )
-                    circleIconButton(
-                        systemName: "forward.end.fill",
-                        isEnabled: canGoNext,
-                        focusTag: .next,
-                        action: { playNext(showFullControls: true) }
-                    )
-                }
-                circleIconButton(
-                    systemName: "info.circle",
-                    isEnabled: true,
-                    focusTag: .stats,
-                    action: {
-                        showDebug.toggle()
-                        scheduleAutoHide()
-                    }
-                )
-                circleIconButton(
-                    systemName: "gearshape.fill",
-                    isEnabled: true,
-                    focusTag: .settings,
-                    action: {
-                        showSettings = true
-                        hideTask?.cancel()
-                    }
-                )
+                .focusSection()
             }
             .padding(.horizontal, 60)
             .padding(.top, 40)
@@ -723,15 +923,17 @@ struct PlayerView: View {
         .onMoveCommand { direction in
             switch direction {
             case .left:
-                if hasMultipleItems {
+                if hasLiveCategories {
                     hideTask?.cancel()
                     controlsVisible = false
-                    showChannelList = true
+                    showCategoryList = true
                 }
             case .right:
                 if hasMultipleItems {
                     hideTask?.cancel()
                     controlsVisible = false
+                    drawerItems = nil
+                    drawerCategoryId = nil
                     showChannelList = true
                 }
             case .down:
@@ -752,13 +954,28 @@ struct PlayerView: View {
         focusTag: PlayerControl,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        let isFocused = focusedControl == focusTag
+        return Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 32, weight: .semibold))
-                .padding(20)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(isFocused ? .black : .white)
+                .frame(width: 58, height: 58)
+                .background(
+                    Circle()
+                        .fill(isFocused ? Color.white : Color.black.opacity(0.45))
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            isFocused ? Color.white : Color.white.opacity(0.18),
+                            lineWidth: 1
+                        )
+                )
         }
-        .buttonStyle(.plain)
-        .background(.black.opacity(0.35), in: Circle())
+        .buttonStyle(AppleTVFlatButtonStyle())
+        .scaleEffect(isFocused ? 1.1 : 1.0)
+        .shadow(color: isFocused ? .black.opacity(0.4) : .clear, radius: 10, y: 4)
+        .animation(.easeOut(duration: 0.13), value: isFocused)
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1.0 : 0.35)
         .focused($focusedControl, equals: focusTag)
@@ -829,7 +1046,11 @@ struct PlayerView: View {
         }
         DispatchQueue.main.async {
             if focusedControl == nil || focusedControl == .surface {
-                focusedControl = isLiveStream && hasMultipleItems ? .channelList : .scrubber
+                if isLiveStream {
+                    focusedControl = hasMultipleItems ? .channelList : .settings
+                } else {
+                    focusedControl = .scrubber
+                }
             }
         }
         scheduleAutoHide()
@@ -856,7 +1077,7 @@ struct PlayerView: View {
         hideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
             guard !Task.isCancelled else { return }
-            guard !player.isPaused, !showSettings, !showChannelList else { return }
+            guard !player.isPaused, !showSettings, !showChannelList, !showCategoryList, epgMappingTarget == nil else { return }
             withAnimation(.easeInOut(duration: 0.25)) {
                 controlsVisible = false
             }
@@ -900,12 +1121,162 @@ struct PlayerView: View {
     }
 }
 
-// MARK: - In-Player Live Channel Drawer (Siri Remote Touchpad + Clickpad)
+// MARK: - In-Player Live Category Drawer (Left Arrow)
+
+private struct LiveCategoryDrawer: View {
+    let activeCategoryId: String?
+    let onSelectCategory: (String) -> Void
+    let onClose: () -> Void
+
+    @ObservedObject private var contentStore = PlaylistContentStore.shared
+    @ObservedObject private var favoritesStore = TVFavoritesStore.shared
+    @FocusState private var focusedCategoryId: String?
+
+    private struct DrawerCategory: Identifiable {
+        let id: String
+        let title: String
+        let count: Int
+        let icon: String?
+    }
+
+    private var categories: [DrawerCategory] {
+        var list: [DrawerCategory] = []
+        let favCount = contentStore.liveStreams.filter { favoritesStore.liveIds.contains($0.stream.streamId) }.count
+        if favCount > 0 {
+            list.append(.init(
+                id: LiveTVTabView.favoritesCategoryId,
+                title: L("favorites.title"),
+                count: favCount,
+                icon: "heart.fill"
+            ))
+        }
+        for cat in contentStore.liveCategories {
+            let count = contentStore.liveStreamsByCategoryId[cat.id]?.count ?? 0
+            list.append(.init(id: cat.id, title: cat.name, count: count, icon: nil))
+        }
+        if !contentStore.liveStreams.isEmpty {
+            list.append(.init(
+                id: LiveTVTabView.allCategoryId,
+                title: L("category.all_live"),
+                count: contentStore.liveStreams.count,
+                icon: "tv"
+            ))
+        }
+        return list
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text(L("tv.live.categories"))
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Text("\(categories.count)")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 36)
+
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 5) {
+                            ForEach(categories) { cat in
+                                let isCurrent = cat.id == activeCategoryId
+                                let isFocused = focusedCategoryId == cat.id
+                                Button {
+                                    onSelectCategory(cat.id)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Capsule()
+                                            .fill(isCurrent && !isFocused ? Color.accentColor : Color.clear)
+                                            .frame(width: 3, height: 18)
+
+                                        if let icon = cat.icon {
+                                            Image(systemName: icon)
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .foregroundStyle(
+                                                    isFocused
+                                                        ? .black
+                                                        : (cat.id == LiveTVTabView.favoritesCategoryId ? .pink : .white.opacity(0.8))
+                                                )
+                                        }
+
+                                        Text(cat.title)
+                                            .font(.system(size: 20, weight: isCurrent || isFocused ? .semibold : .regular))
+                                            .foregroundStyle(isFocused ? .black : .white)
+                                            .lineLimit(1)
+
+                                        Spacer(minLength: 8)
+
+                                        Text("\(cat.count)")
+                                            .font(.system(size: 15, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(isFocused ? .black.opacity(0.55) : .white.opacity(0.45))
+
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(isFocused ? .black.opacity(0.55) : .white.opacity(0.3))
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(
+                                                isFocused
+                                                    ? Color.white
+                                                    : (isCurrent ? Color.white.opacity(0.14) : Color.white.opacity(0.04))
+                                            )
+                                    )
+                                }
+                                .buttonStyle(AppleTVFlatButtonStyle())
+                                .scaleEffect(isFocused ? 1.015 : 1.0)
+                                .animation(.easeOut(duration: 0.13), value: isFocused)
+                                .id(cat.id)
+                                .focused($focusedCategoryId, equals: cat.id)
+                                .onMoveCommand { dir in
+                                    if dir == .right {
+                                        onSelectCategory(cat.id)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 40)
+                    }
+                    .onAppear {
+                        let initial = activeCategoryId ?? categories.first?.id
+                        DispatchQueue.main.async {
+                            focusedCategoryId = initial
+                            if let initial {
+                                proxy.scrollTo(initial, anchor: .center)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(width: 440)
+            .background(.ultraThinMaterial)
+            .background(Color.black.opacity(0.76))
+            .ignoresSafeArea()
+
+            Spacer()
+        }
+        .onExitCommand { onClose() }
+    }
+}
+
+// MARK: - In-Player Live Channel Drawer (Right Arrow)
 
 private struct LiveChannelDrawer: View {
+    let title: String
     let items: [PlayableItem]
     let currentIndex: Int
+    let isCurrentPlayingQueue: Bool
     let onSelect: (Int) -> Void
+    let onOpenCategories: (() -> Void)?
     let onClose: () -> Void
 
     @ObservedObject private var epgService = TVEPGService.shared
@@ -915,24 +1286,25 @@ private struct LiveChannelDrawer: View {
         HStack(spacing: 0) {
             Spacer()
 
-            VStack(alignment: .leading, spacing: 20) {
-                HStack {
-                    Text(L("tv.player.channel_list"))
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 12) {
+                    Text(title)
                         .font(.title3.weight(.bold))
                         .foregroundStyle(.white)
+                        .lineLimit(1)
                     Spacer()
-                    Text("\(currentIndex + 1) / \(items.count)")
+                    Text("\(items.count)")
                         .font(.callout.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(.white.opacity(0.6))
                 }
-                .padding(.horizontal, 28)
+                .padding(.horizontal, 24)
                 .padding(.top, 36)
 
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 8) {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 6) {
                             ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
-                                let isCurrent = idx == currentIndex
+                                let isCurrent = isCurrentPlayingQueue && idx == currentIndex
                                 let isFocused = focusedIndex == idx
                                 let sid = item.historyTags.flatMap { Int($0.streamId) }
                                 let epg = sid.flatMap { epgService.snapshot(for: $0) }
@@ -940,13 +1312,13 @@ private struct LiveChannelDrawer: View {
                                 Button {
                                     onSelect(idx)
                                 } label: {
-                                    HStack(spacing: 14) {
+                                    HStack(spacing: 12) {
                                         Text("\(idx + 1)")
-                                            .font(.caption.monospacedDigit().weight(.semibold))
+                                            .font(.system(size: 15, weight: .semibold).monospacedDigit())
                                             .foregroundStyle(
-                                                isFocused ? .black.opacity(0.65) : (isCurrent ? Color.accentColor : .white.opacity(0.5))
+                                                isFocused ? .black.opacity(0.6) : (isCurrent ? Color.accentColor : .white.opacity(0.45))
                                             )
-                                            .frame(width: 44, alignment: .trailing)
+                                            .frame(width: 38, alignment: .trailing)
 
                                         ChannelLogoBadge(
                                             url: item.historyTags?.imageURL.flatMap(URL.init(string:)),
@@ -984,27 +1356,34 @@ private struct LiveChannelDrawer: View {
                                                 .foregroundStyle(isFocused ? .black : Color.accentColor)
                                         }
                                     }
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(
+                                                isFocused
+                                                    ? Color.white
+                                                    : (isCurrent ? Color.accentColor.opacity(0.24) : Color.white.opacity(0.05))
+                                            )
+                                    )
                                 }
-                                .buttonStyle(.plain)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .fill(
-                                            isFocused
-                                                ? Color.white
-                                                : (isCurrent ? Color.accentColor.opacity(0.24) : Color.white.opacity(0.06))
-                                        )
-                                )
+                                .buttonStyle(AppleTVFlatButtonStyle())
+                                .scaleEffect(isFocused ? 1.012 : 1.0)
+                                .animation(.easeOut(duration: 0.13), value: isFocused)
                                 .id(idx)
                                 .focused($focusedIndex, equals: idx)
+                                .onMoveCommand { dir in
+                                    if dir == .left, let onOpenCategories {
+                                        onOpenCategories()
+                                    }
+                                }
                                 .onAppear {
                                     if let sid { epgService.requestIfNeeded(streamId: sid) }
                                 }
                             }
                         }
-                        .padding(.horizontal, 24)
+                        .padding(.horizontal, 18)
                         .padding(.bottom, 40)
                     }
                     .onAppear {
@@ -1015,9 +1394,9 @@ private struct LiveChannelDrawer: View {
                     }
                 }
             }
-            .frame(width: 680)
+            .frame(width: 640)
             .background(.ultraThinMaterial)
-            .background(Color.black.opacity(0.75))
+            .background(Color.black.opacity(0.76))
             .ignoresSafeArea()
         }
         .onExitCommand { onClose() }
