@@ -505,3 +505,9 @@
 "tv.playback.auto_skip_toast" = "%@ unavailable — skipping to next channel…";
 "tv.playback.preload_ready" = "Instant Zap Ready";
 "tv.playback.preload_limit_paused" = "Server rejected 2nd connection — preloading paused";
+"tv.playlist.add_new" = "Add New Server";
+"tv.playlist.active_badge" = "Active";
+"tv.playlist.replace_existing" = "Delete old servers (replace)";
+"tv.playlist.replace_existing_desc" = "Automatically deletes %d existing server(s) and their cached data once the new server connects.";
+"tv.playlist.save_and_connect" = "Save & Connect";
+"tv.playlist.deleted_toast" = "Server deleted";

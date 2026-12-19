@@ -505,3 +505,9 @@
 "tv.playback.auto_skip_toast" = "%@ açılmadı — sıradaki kanala geçiliyor…";
 "tv.playback.preload_ready" = "Anında Geçiş Hazır";
 "tv.playback.preload_limit_paused" = "Sunucu 2. bağlantıyı reddetti — ön yükleme duraklatıldı";
+"tv.playlist.add_new" = "Yeni Sunucu Ekle";
+"tv.playlist.active_badge" = "Aktif";
+"tv.playlist.replace_existing" = "Eski sunucuları sil (yerine geç)";
+"tv.playlist.replace_existing_desc" = "Yeni sunucu eklendiğinde mevcut %d sunucu ve eski verileri otomatik olarak silinir.";
+"tv.playlist.save_and_connect" = "Kaydet ve Bağlan";
+"tv.playlist.deleted_toast" = "Sunucu silindi";

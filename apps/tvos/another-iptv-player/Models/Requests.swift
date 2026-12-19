@@ -83,6 +83,70 @@ final class TVToastCenter: ObservableObject {
     }
 }
 
+// MARK: - Playlist Cleanup & Build 13 One-Time Clean Start
+
+@MainActor
+enum TVPlaylistCleanup {
+    private static let legacyResetKey = "odin_tv_clean_reset_v13"
+
+    /// Runs once on first launch of Build 13 to clear legacy playlists & cached streams
+    /// from earlier test builds so the user starts cleanly on the Add Server screen.
+    static func performOneTimeLegacyResetIfNeeded(database: AppDatabase? = nil) async -> Bool {
+        let db = database ?? .shared
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: legacyResetKey) else { return false }
+        defaults.set(true, forKey: legacyResetKey)
+        await deleteAllPlaylists(exceptId: nil, database: db)
+        defaults.removeObject(forKey: "lastPlaylistId")
+        return true
+    }
+
+    static func deletePlaylist(id: UUID, database: AppDatabase? = nil) async {
+        let db = database ?? .shared
+        if PlaylistContentStore.shared.activePlaylistId == id {
+            TVPlaybackCoordinator.shared.stopLive()
+            PlaylistContentStore.shared.reset()
+        }
+        ContinueWatchingExcludedCategoryStore.shared.removeAll(playlistId: id)
+        TVEPGMappingStore.shared.removeAll(playlistId: id)
+        do {
+            _ = try await db.write { db in
+                try Playlist.deleteOne(db, id: id)
+            }
+        } catch {
+            print("[TVPlaylistCleanup] deletePlaylist failed: \(error)")
+        }
+    }
+
+    static func deleteAllPlaylists(exceptId keepId: UUID?, database: AppDatabase? = nil) async {
+        let db = database ?? .shared
+        let existing: [Playlist] = (try? await db.read { db in
+            try Playlist.fetchAll(db)
+        }) ?? []
+        let targets = existing.filter { $0.id != keepId }
+        guard !targets.isEmpty else { return }
+
+        for p in targets {
+            ContinueWatchingExcludedCategoryStore.shared.removeAll(playlistId: p.id)
+            TVEPGMappingStore.shared.removeAll(playlistId: p.id)
+        }
+        if let active = PlaylistContentStore.shared.activePlaylistId, active != keepId {
+            TVPlaybackCoordinator.shared.stopLive()
+            PlaylistContentStore.shared.reset()
+        }
+        let targetIds = targets.map(\.id)
+        do {
+            _ = try await db.write { db in
+                for tid in targetIds {
+                    try Playlist.deleteOne(db, id: tid)
+                }
+            }
+        } catch {
+            print("[TVPlaylistCleanup] deleteAllPlaylists failed: \(error)")
+        }
+    }
+}
+
 // MARK: - Favorites Store (tvOS)
 
 @MainActor

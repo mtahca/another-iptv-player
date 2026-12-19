@@ -396,6 +396,17 @@ final class TVEPGMappingStore: ObservableObject {
         }
         if changed { version &+= 1 }
     }
+
+    func removeAll(playlistId: UUID) {
+        var changed = false
+        for key in [storageKey(for: playlistId), legacyStorageKey(for: playlistId)] {
+            if defaults.object(forKey: key) != nil {
+                defaults.removeObject(forKey: key)
+                changed = true
+            }
+        }
+        if changed { version &+= 1 }
+    }
 }
 
 /// Normalizes IPTV channel names so variants like "TR: BEIN SPORTS 1 4K RAW",

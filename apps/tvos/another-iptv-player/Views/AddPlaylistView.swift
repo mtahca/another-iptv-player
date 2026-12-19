@@ -7,7 +7,8 @@ private enum PlaylistFormField: Hashable {
 
 struct AddPlaylistView: View {
     let editingPlaylist: Playlist?
-    let onFinished: () -> Void
+    let existingPlaylistCount: Int
+    let onFinished: (Playlist) -> Void
     let onCancel: () -> Void
 
     @FocusState private var focusedField: PlaylistFormField?
@@ -17,6 +18,7 @@ struct AddPlaylistView: View {
     @State private var username: String
     @State private var password: String
     @State private var filterAdultContent: Bool
+    @State private var replaceExistingPlaylists: Bool
 
     @State private var isLoading = false
     @State private var progressMessage: String?
@@ -25,10 +27,12 @@ struct AddPlaylistView: View {
 
     init(
         editingPlaylist: Playlist? = nil,
-        onFinished: @escaping () -> Void,
+        existingPlaylistCount: Int = 0,
+        onFinished: @escaping (Playlist) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.editingPlaylist = editingPlaylist
+        self.existingPlaylistCount = existingPlaylistCount
         self.onFinished = onFinished
         self.onCancel = onCancel
         _name = State(initialValue: editingPlaylist?.name ?? "")
@@ -36,6 +40,7 @@ struct AddPlaylistView: View {
         _username = State(initialValue: editingPlaylist?.username ?? "")
         _password = State(initialValue: editingPlaylist?.password ?? "")
         _filterAdultContent = State(initialValue: editingPlaylist?.filterAdultContent ?? false)
+        _replaceExistingPlaylists = State(initialValue: false)
     }
 
     private var canSave: Bool {
@@ -48,66 +53,95 @@ struct AddPlaylistView: View {
 
     var body: some View {
         ZStack {
-            Form {
-                Section {
-                    TextField(L("add_playlist.name_placeholder"), text: $name)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.words)
-                        .focused($focusedField, equals: .name)
-                        .submitLabel(.next)
-                        .onSubmit { focusedField = .url }
+            NavigationStack {
+                Form {
+                    Section {
+                        TextField(L("add_playlist.name_placeholder"), text: $name)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.words)
+                            .focused($focusedField, equals: .name)
+                            .submitLabel(.next)
+                            .onSubmit { focusedField = .url }
 
-                    TextField(L("add_playlist.server_url"), text: $url)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .focused($focusedField, equals: .url)
-                        .submitLabel(.next)
-                        .onSubmit { focusedField = .username }
-                } header: {
-                    Text(L("add_playlist.section.info"))
+                        TextField(L("add_playlist.server_url"), text: $url)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .focused($focusedField, equals: .url)
+                            .submitLabel(.next)
+                            .onSubmit { focusedField = .username }
+                    } header: {
+                        Text(L("add_playlist.section.info"))
+                    }
+
+                    Section {
+                        TextField(L("add_playlist.username"), text: $username)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .focused($focusedField, equals: .username)
+                            .submitLabel(.next)
+                            .onSubmit { focusedField = .password }
+
+                        SecureField(L("add_playlist.password"), text: $password)
+                            .autocorrectionDisabled()
+                            .focused($focusedField, equals: .password)
+                            .submitLabel(.done)
+                            .onSubmit { focusedField = nil }
+                    } header: {
+                        Text(L("add_playlist.section.credentials"))
+                    }
+
+                    Section {
+                        Toggle(L("add_playlist.filter_adult"), isOn: $filterAdultContent)
+
+                        if editingPlaylist == nil && existingPlaylistCount > 0 {
+                            Toggle(isOn: $replaceExistingPlaylists) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(L("tv.playlist.replace_existing"))
+                                    Text(L("tv.playlist.replace_existing_desc", existingPlaylistCount))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    } header: {
+                        Text(L("add_playlist.section.content_settings"))
+                    } footer: {
+                        Text(L("add_playlist.filter_adult.desc"))
+                    }
+
+                    // Explicit, always-reachable Save & Cancel actions inside the Form
+                    Section {
+                        Button {
+                            Task { await savePlaylist() }
+                        } label: {
+                            HStack {
+                                Image(systemName: "checkmark.circle.fill")
+                                Text(L("tv.playlist.save_and_connect"))
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .disabled(!canSave)
+
+                        Button(role: .cancel) {
+                            onCancel()
+                        } label: {
+                            HStack {
+                                Image(systemName: "xmark")
+                                Text(L("common.cancel"))
+                            }
+                        }
+                        .disabled(isLoading)
+                    }
                 }
-
-                Section {
-                    TextField(L("add_playlist.username"), text: $username)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .focused($focusedField, equals: .username)
-                        .submitLabel(.next)
-                        .onSubmit { focusedField = .password }
-
-                    SecureField(L("add_playlist.password"), text: $password)
-                        .autocorrectionDisabled()
-                        .focused($focusedField, equals: .password)
-                        .submitLabel(.done)
-                        .onSubmit { focusedField = nil }
-                } header: {
-                    Text(L("add_playlist.section.credentials"))
-                }
-
-                Section {
-                    Toggle(L("add_playlist.filter_adult"), isOn: $filterAdultContent)
-                } header: {
-                    Text(L("add_playlist.section.content_settings"))
-                } footer: {
-                    Text(L("add_playlist.filter_adult.desc"))
-                }
+                .navigationTitle(editingPlaylist == nil ? L("add_playlist.xtream.title_new") : L("add_playlist.xtream.title_edit"))
             }
 
             if isLoading {
                 loadingOverlay
             }
         }
-        .navigationTitle(editingPlaylist == nil ? L("add_playlist.xtream.title_new") : L("add_playlist.xtream.title_edit"))
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button(L("common.cancel")) { onCancel() }
-            }
-            ToolbarItem(placement: .confirmationAction) {
-                Button(L("common.save")) {
-                    Task { await savePlaylist() }
-                }
-                .disabled(!canSave)
-            }
+        .onExitCommand {
+            if !isLoading { onCancel() }
         }
         .alert(L("common.error"), isPresented: $showError) {
             Button(L("common.ok"), role: .cancel) { }
@@ -118,16 +152,17 @@ struct AddPlaylistView: View {
 
     private var loadingOverlay: some View {
         ZStack {
-            Color.black.opacity(0.6).ignoresSafeArea()
+            Color.black.opacity(0.65).ignoresSafeArea()
             VStack(spacing: 20) {
                 ProgressView()
+                    .controlSize(.large)
                 Text(progressMessage ?? L("add_playlist.verifying"))
                     .font(.headline)
                     .multilineTextAlignment(.center)
             }
             .padding(40)
             .background(.regularMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
     }
 
@@ -159,7 +194,7 @@ struct AddPlaylistView: View {
         if !detailsChanged {
             do {
                 try await AppDatabase.shared.write { db in try newPlaylist.save(db) }
-                onFinished()
+                onFinished(newPlaylist)
             } catch {
                 present(error: error.localizedDescription)
             }
@@ -182,7 +217,11 @@ struct AddPlaylistView: View {
                 }
             }
 
-            onFinished()
+            if editingPlaylist == nil && replaceExistingPlaylists {
+                await TVPlaylistCleanup.deleteAllPlaylists(exceptId: newPlaylist.id)
+            }
+
+            onFinished(newPlaylist)
         } catch {
             present(error: L("add_playlist.download_save_error", error.localizedDescription))
         }
@@ -193,7 +232,6 @@ struct AddPlaylistView: View {
         showError = true
     }
 
-    /// Match the phase wording the Add flow used before (different from Refresh).
     private func localizedProgress(for phase: PlaylistSyncService.Phase) -> String {
         switch phase {
         case .clearing:        return L("add_playlist.verifying")

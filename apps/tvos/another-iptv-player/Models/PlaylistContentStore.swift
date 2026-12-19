@@ -39,6 +39,15 @@ final class PlaylistContentStore: ObservableObject {
         streamsLoaded = false
     }
 
+    func reset() {
+        loadToken = nil
+        activePlaylistId = nil
+        isLoading = false
+        loadingMessage = nil
+        loadError = nil
+        clearLists()
+    }
+
     // MARK: - Filtering
 
     func liveStreams(inCategoryId categoryId: String, searchText: String) -> [LiveStreamWithCategory] {

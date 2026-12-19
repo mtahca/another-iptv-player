@@ -1,119 +1,215 @@
 import SwiftUI
 
-// MARK: - Yeni playlist: native NavigationStack + NavigationLink
+// MARK: - Add New Server / Playlist Flow (Apple TV Native)
 
 struct PlaylistAddNavigationView: View {
+    let existingPlaylistCount: Int
+    let onSaved: (Playlist) -> Void
     let onClose: () -> Void
 
-    @State private var navPath: [PlaylistKind] = []
+    @State private var selectedKind: PlaylistKind?
+    @FocusState private var focusedKind: KindFocus?
+
+    private enum KindFocus: Hashable {
+        case xtream, m3u, cancel
+    }
 
     var body: some View {
-        ModalMaterialBackground {
-            NavigationStack(path: $navPath) {
-                List {
-                    Section(header: Text(L("playlist_type.section"))) {
-                        NavigationLink(value: PlaylistKind.xtream) {
-                            playlistKindRow(
-                                icon: "server.rack",
-                                title: L("playlist_type.xtream.title"),
-                                subtitle: L("playlist_type.xtream.subtitle")
-                            )
-                        }
-                        NavigationLink(value: PlaylistKind.m3u) {
-                            playlistKindRow(
-                                icon: "list.bullet.rectangle.portrait",
-                                title: L("playlist_type.m3u.title"),
-                                subtitle: L("playlist_type.m3u.subtitle")
-                            )
-                        }
-                    }
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.06, green: 0.07, blue: 0.11),
+                    Color(red: 0.03, green: 0.03, blue: 0.05),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            if let kind = selectedKind {
+                switch kind {
+                case .xtream:
+                    AddPlaylistView(
+                        editingPlaylist: nil,
+                        existingPlaylistCount: existingPlaylistCount,
+                        onFinished: onSaved,
+                        onCancel: { selectedKind = nil }
+                    )
+                case .m3u:
+                    AddM3UPlaylistView(
+                        editingPlaylist: nil,
+                        existingPlaylistCount: existingPlaylistCount,
+                        onFinished: onSaved,
+                        onCancel: { selectedKind = nil }
+                    )
                 }
-                .navigationTitle(L("playlist_type.title"))
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button(L("common.cancel")) { onClose() }
-                    }
-                }
-                .navigationDestination(for: PlaylistKind.self) { kind in
-                    switch kind {
-                    case .xtream:
-                        AddPlaylistView(
-                            editingPlaylist: nil,
-                            onFinished: onClose,
-                            onCancel: popNav
-                        )
-                    case .m3u:
-                        AddM3UPlaylistView(
-                            editingPlaylist: nil,
-                            onFinished: onClose,
-                            onCancel: popNav
-                        )
-                    }
-                }
+            } else {
+                typeSelectionBody
+            }
+        }
+        .onExitCommand {
+            if selectedKind != nil {
+                selectedKind = nil
+            } else {
+                onClose()
             }
         }
     }
 
-    private func popNav() {
-        if !navPath.isEmpty {
-            navPath.removeLast()
-        } else {
-            onClose()
+    private var typeSelectionBody: some View {
+        VStack(alignment: .leading, spacing: 32) {
+            HStack {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L("playlist_type.title"))
+                        .font(.system(size: 36, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text(L("playlist_type.section"))
+                        .font(.callout)
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                Spacer()
+
+                let cancelFocused = focusedKind == .cancel
+                Button(action: onClose) {
+                    Text(L("common.cancel"))
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(cancelFocused ? .black : .white)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 12)
+                        .background(
+                            Capsule()
+                                .fill(cancelFocused ? Color.white : Color.white.opacity(0.14))
+                        )
+                }
+                .buttonStyle(AppleTVFlatButtonStyle())
+                .scaleEffect(cancelFocused ? 1.04 : 1.0)
+                .animation(.easeOut(duration: 0.13), value: cancelFocused)
+                .focused($focusedKind, equals: .cancel)
+            }
+
+            VStack(spacing: 18) {
+                kindOptionCard(
+                    icon: "server.rack",
+                    title: L("playlist_type.xtream.title"),
+                    subtitle: L("playlist_type.xtream.subtitle"),
+                    tag: .xtream
+                ) {
+                    selectedKind = .xtream
+                }
+
+                kindOptionCard(
+                    icon: "list.bullet.rectangle.portrait",
+                    title: L("playlist_type.m3u.title"),
+                    subtitle: L("playlist_type.m3u.subtitle"),
+                    tag: .m3u
+                ) {
+                    selectedKind = .m3u
+                }
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 100)
+        .padding(.vertical, 64)
+        .onAppear {
+            DispatchQueue.main.async {
+                focusedKind = .xtream
+            }
         }
     }
 
-    private func playlistKindRow(icon: String, title: String, subtitle: String) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.title2)
-                .frame(width: 36, alignment: .center)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(title)
-                    .font(.headline)
-                Text(subtitle)
-                    .font(.subheadline)
+    private func kindOptionCard(
+        icon: String,
+        title: String,
+        subtitle: String,
+        tag: KindFocus,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isFocused = focusedKind == tag
+        return Button(action: action) {
+            HStack(spacing: 20) {
+                Image(systemName: icon)
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(isFocused ? .black : Color.accentColor)
+                    .frame(width: 56, height: 56)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(isFocused ? Color.black.opacity(0.08) : Color.white.opacity(0.08))
+                    )
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(isFocused ? .black : .white)
+                    Text(subtitle)
+                        .font(.system(size: 17))
+                        .foregroundStyle(isFocused ? .black.opacity(0.68) : .white.opacity(0.6))
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(isFocused ? .black.opacity(0.6) : .white.opacity(0.4))
             }
-            Spacer(minLength: 0)
+            .padding(.horizontal, 26)
+            .padding(.vertical, 22)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(isFocused ? Color.white : Color.white.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.10), lineWidth: 1)
+            )
         }
-        .padding(.vertical, 4)
+        .buttonStyle(AppleTVFlatButtonStyle())
+        .scaleEffect(isFocused ? 1.015 : 1.0)
+        .animation(.easeOut(duration: 0.13), value: isFocused)
+        .focused($focusedKind, equals: tag)
     }
 }
 
-// MARK: - Düzenleme: tek form, kendi Navigation başlığı
+// MARK: - Edit Existing Playlist Container
 
 struct PlaylistEditContainerView: View {
     let playlist: Playlist
+    let onSaved: (Playlist) -> Void
     let onClose: () -> Void
 
     var body: some View {
-        ModalMaterialBackground {
-            NavigationStack {
-                Group {
-                    if playlist.kind == .m3u {
-                        AddM3UPlaylistView(
-                            editingPlaylist: playlist,
-                            onFinished: onClose,
-                            onCancel: onClose
-                        )
-                    } else {
-                        AddPlaylistView(
-                            editingPlaylist: playlist,
-                            onFinished: onClose,
-                            onCancel: onClose
-                        )
-                    }
-                }
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.06, green: 0.07, blue: 0.11),
+                    Color(red: 0.03, green: 0.03, blue: 0.05),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            if playlist.kind == .m3u {
+                AddM3UPlaylistView(
+                    editingPlaylist: playlist,
+                    existingPlaylistCount: 0,
+                    onFinished: onSaved,
+                    onCancel: onClose
+                )
+            } else {
+                AddPlaylistView(
+                    editingPlaylist: playlist,
+                    existingPlaylistCount: 0,
+                    onFinished: onSaved,
+                    onCancel: onClose
+                )
             }
         }
+        .onExitCommand { onClose() }
     }
 }
 
-/// Heavy frosted-glass wrapper used by inline modal overlays on tvOS —
-/// `presentationBackground` on a `fullScreenCover` can't reach the underlying
-/// ContentView (tvOS paints the cover's backing opaque), so we render the
-/// modal inline in ContentView's ZStack and blur what's actually behind it.
-/// Using `ultraThickMaterial` (Apple's own choice for Settings / pairing
-/// sheets) so the previous screen's shapes blur into an unreadable wash.
 struct ModalMaterialBackground<Content: View>: View {
     @ViewBuilder let content: () -> Content
 

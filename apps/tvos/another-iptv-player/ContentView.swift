@@ -10,10 +10,9 @@ struct ContentView: View {
     }
 
     @State private var selectedPlaylist: Playlist?
-    @State private var playlistFullScreen: PlaylistFullScreen?
     @State private var showPlaylistSwitcher = false
-    @State private var playlistToDelete: Playlist?
-    @State private var showingDeleteAlert = false
+    @State private var showWelcomeAdd = false
+    @State private var hasCompletedStartupCheck = false
     @State private var hasAttemptedAutoLoad = false
     @Environment(\.appDatabase) private var appDatabase
 
@@ -21,110 +20,116 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            baseLayer
+            LinearGradient(
+                colors: [
+                    Color(red: 0.06, green: 0.07, blue: 0.10),
+                    Color(red: 0.03, green: 0.03, blue: 0.05),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
 
-            if showPlaylistSwitcher {
-                PlaylistSwitcherView(
-                    playlists: playlists ?? [],
-                    currentPlaylistId: selectedPlaylist?.id,
-                    onSelect: { pick($0) },
-                    onAddRequest: { playlistFullScreen = .add },
-                    onEditRequest: { playlistFullScreen = .edit($0) },
-                    onDeleteRequest: { requestDelete($0) },
-                    onClose: closeSwitcher
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.97)))
-                .zIndex(1)
-                .onExitCommand(perform: closeSwitcher)
-            }
-
-            if let route = playlistFullScreen {
-                Group {
-                    switch route {
-                    case .add:
-                        PlaylistAddNavigationView(onClose: dismissModal)
-                    case .edit(let playlist):
-                        PlaylistEditContainerView(playlist: playlist, onClose: dismissModal)
-                    }
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.97)))
-                .zIndex(2)
-                .onExitCommand(perform: dismissModal)
+            if hasCompletedStartupCheck {
+                baseLayer
+            } else {
+                ProgressView()
+                    .controlSize(.large)
             }
         }
-        .animation(.easeInOut(duration: 0.28), value: playlistFullScreen)
-        .animation(.easeInOut(duration: 0.28), value: showPlaylistSwitcher)
-        .animation(.easeInOut(duration: 0.35), value: selectedPlaylist?.id)
-        .onAppear {
-            if let playlists = playlists {
+        .animation(.easeInOut(duration: 0.3), value: selectedPlaylist?.id)
+        .task {
+            let didReset = await TVPlaylistCleanup.performOneTimeLegacyResetIfNeeded(database: appDatabase)
+            if didReset {
+                selectedPlaylist = nil
+            }
+            hasCompletedStartupCheck = true
+            if let playlists {
                 attemptAutoLoad(playlists)
             }
         }
         .onChange(of: playlists) { _, newList in
-            if let newList = newList {
-                attemptAutoLoad(newList)
-                reconcileSelection(with: newList)
-            }
+            guard hasCompletedStartupCheck, let newList else { return }
+            attemptAutoLoad(newList)
+            reconcileSelection(with: newList)
         }
-        .alert(L("playlists.delete.title"), isPresented: $showingDeleteAlert) {
-            Button(L("common.delete"), role: .destructive) {
-                if let playlist = playlistToDelete {
-                    performDelete(playlist: playlist)
-                }
-            }
-            Button(L("common.cancel"), role: .cancel) {
-                playlistToDelete = nil
-            }
-        } message: {
-            Text(L("playlists.delete.message"))
+        // Native fullScreenCover modals prevent focus leaks into DashboardView underneath!
+        .fullScreenCover(isPresented: $showPlaylistSwitcher) {
+            PlaylistSwitcherView(
+                playlists: playlists ?? [],
+                currentPlaylistId: selectedPlaylist?.id,
+                onSelect: { pick($0) },
+                onSaved: { saved in
+                    pick(saved)
+                },
+                onDelete: { playlist in
+                    Task {
+                        await TVPlaylistCleanup.deletePlaylist(id: playlist.id, database: appDatabase)
+                        TVToastCenter.shared.show(icon: "trash", message: L("tv.playlist.deleted_toast"))
+                    }
+                },
+                onClose: { showPlaylistSwitcher = false }
+            )
+        }
+        .fullScreenCover(isPresented: $showWelcomeAdd) {
+            PlaylistAddNavigationView(
+                existingPlaylistCount: playlists?.count ?? 0,
+                onSaved: { saved in
+                    showWelcomeAdd = false
+                    pick(saved)
+                },
+                onClose: { showWelcomeAdd = false }
+            )
         }
     }
 
     @ViewBuilder
     private var baseLayer: some View {
         if let playlist = selectedPlaylist {
-            DashboardView(playlist: playlist, onSwitchPlaylist: openSwitcher)
-                .transition(.opacity.combined(with: .scale(scale: 1.02)))
+            DashboardView(playlist: playlist, onSwitchPlaylist: {
+                showPlaylistSwitcher = true
+            })
+            .id(playlist.id)
+            .transition(.opacity)
         } else if (playlists?.isEmpty ?? true) {
             welcomeView
         } else {
-            Color.black.ignoresSafeArea()
+            Color.clear
         }
     }
 
     private var welcomeView: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 24) {
             Image(systemName: "tv.badge.wifi")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 80, height: 80)
+                .font(.system(size: 72, weight: .light))
+                .foregroundStyle(Color.accentColor)
 
-            Text(L("playlists.empty.title"))
-                .font(.title2)
-                .fontWeight(.semibold)
+            Text("Odin Stream")
+                .font(.system(size: 42, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
 
             Text(L("playlists.empty.message"))
+                .font(.title3)
+                .foregroundStyle(.white.opacity(0.68))
                 .multilineTextAlignment(.center)
-                .padding(.horizontal)
+                .frame(maxWidth: 680)
 
             Button {
-                playlistFullScreen = .add
+                showWelcomeAdd = true
             } label: {
-                Text(L("playlists.empty.add_button"))
+                HStack(spacing: 10) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 20, weight: .bold))
+                    Text(L("playlists.empty.add_button"))
+                        .font(.system(size: 22, weight: .semibold))
+                }
+                .padding(.horizontal, 32)
+                .padding(.vertical, 16)
             }
+            .buttonStyle(.borderedProminent)
+            .padding(.top, 8)
         }
-    }
-
-    private func openSwitcher() {
-        showPlaylistSwitcher = true
-    }
-
-    private func closeSwitcher() {
-        showPlaylistSwitcher = false
-    }
-
-    private func dismissModal() {
-        playlistFullScreen = nil
+        .padding(60)
     }
 
     private func attemptAutoLoad(_ list: [Playlist]) {
@@ -142,21 +147,27 @@ struct ContentView: View {
         }
     }
 
-    /// Keeps `selectedPlaylist` consistent when the database list changes
-    /// (e.g. the selected playlist was deleted, or the first one was added).
     private func reconcileSelection(with list: [Playlist]) {
-        if let current = selectedPlaylist,
-           !list.contains(where: { $0.id == current.id }) {
-            selectedPlaylist = list.first
-            persistSelection(list.first)
-        } else if selectedPlaylist == nil, let first = list.first, hasAttemptedAutoLoad {
+        if let current = selectedPlaylist {
+            if let refreshed = list.first(where: { $0.id == current.id }) {
+                if refreshed != current {
+                    selectedPlaylist = refreshed
+                }
+            } else {
+                selectedPlaylist = list.first
+                persistSelection(list.first)
+                if list.isEmpty {
+                    showPlaylistSwitcher = false
+                }
+            }
+        } else if let first = list.first, hasAttemptedAutoLoad {
             selectedPlaylist = first
             persistSelection(first)
         }
     }
 
     private func pick(_ playlist: Playlist) {
-        withAnimation(.easeInOut(duration: 0.35)) {
+        withAnimation(.easeInOut(duration: 0.25)) {
             selectedPlaylist = playlist
             showPlaylistSwitcher = false
         }
@@ -168,24 +179,6 @@ struct ContentView: View {
             UserDefaults.standard.set(playlist.id.uuidString, forKey: lastPlaylistKey)
         } else {
             UserDefaults.standard.removeObject(forKey: lastPlaylistKey)
-        }
-    }
-
-    private func requestDelete(_ playlist: Playlist) {
-        playlistToDelete = playlist
-        showingDeleteAlert = true
-    }
-
-    private func performDelete(playlist: Playlist) {
-        Task {
-            do {
-                _ = try await appDatabase.write { db in
-                    try Playlist.deleteOne(db, id: playlist.id)
-                }
-            } catch {
-                print("Failed to delete playlist: \(error)")
-            }
-            playlistToDelete = nil
         }
     }
 }
