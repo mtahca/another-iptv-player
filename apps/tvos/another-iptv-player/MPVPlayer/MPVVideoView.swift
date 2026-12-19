@@ -23,9 +23,11 @@ final class MPVVideoView: UIView {
     private var lastAppliedRefreshRate: Float = 0
     private var bgObserver: NSObjectProtocol?
     private var fgObserver: NSObjectProtocol?
+    var isActiveDisplay: Bool = true
 
-    init(player: MPVPlayer) {
+    init(player: MPVPlayer, isActiveDisplay: Bool = true) {
         self.player = player
+        self.isActiveDisplay = isActiveDisplay
         super.init(frame: .zero)
 
         isOpaque = true
@@ -58,8 +60,9 @@ final class MPVVideoView: UIView {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.player?.setVideoEnabled(true)
-                self?.player?.play()
+                guard let self, self.isActiveDisplay else { return }
+                self.player?.setVideoEnabled(true)
+                self.player?.play()
             }
         }
     }
@@ -98,6 +101,7 @@ final class MPVVideoView: UIView {
     /// Communicates the stream's frame rate & resolution to Apple TV's AVDisplayManager
     /// so Match Frame Rate switches HDMI output cleanly (e.g. 4K 60Hz / 50Hz / 24Hz).
     func updateDisplayCriteria(refreshRate: Double, width: Int, height: Int) {
+        guard isActiveDisplay else { return }
         #if !targetEnvironment(simulator)
         // Reference AVDisplayManager directly so DEAD_CODE_STRIPPING never drops
         // AVKit.framework (which provides the UIWindow.avDisplayManager category).

@@ -49,6 +49,7 @@ public nonisolated struct MPVPlaybackError: Equatable, Sendable {
 public final class MPVPlayer: ObservableObject {
     @Published public private(set) var isPaused = true
     @Published public private(set) var isConnecting = false
+    @Published public private(set) var hasRenderedVideo = false
     @Published public private(set) var position: TimeInterval = 0
     @Published public private(set) var duration: TimeInterval = 0
     @Published public private(set) var mediaTitle: String = ""
@@ -90,18 +91,32 @@ public final class MPVPlayer: ObservableObject {
         core.dispose()
     }
 
-    public func load(_ url: URL, startAt seconds: TimeInterval = 0, isLive: Bool = false) {
+    public func load(_ url: URL, startAt seconds: TimeInterval = 0, isLive: Bool = false, muted: Bool = false) {
         errorMessage = nil
         playbackError = nil
         isConnecting = true
+        hasRenderedVideo = false
         streamFPS = 0
         deliveredFPS = 0
         videoWidth = 0
         videoHeight = 0
         isHDR = false
-        core.load(url, startAt: seconds, isLive: isLive)
+        core.load(url, startAt: seconds, isLive: isLive, muted: muted)
     }
 
+    public func stop() {
+        isConnecting = false
+        hasRenderedVideo = false
+        errorMessage = nil
+        playbackError = nil
+        videoWidth = 0
+        videoHeight = 0
+        streamFPS = 0
+        deliveredFPS = 0
+        core.stop()
+    }
+
+    public func setMuted(_ muted: Bool) { core.setMuted(muted) }
     public func play() { core.setPaused(false) }
     public func pause() { core.setPaused(true) }
     public func togglePause() { core.togglePause() }
@@ -120,9 +135,13 @@ public final class MPVPlayer: ObservableObject {
     fileprivate func applyDuration(_ v: TimeInterval) { duration = v }
     fileprivate func applyPaused(_ v: Bool) { isPaused = v }
     fileprivate func applyMediaTitle(_ v: String) { mediaTitle = v }
-    fileprivate func applyConnecting(_ v: Bool) { isConnecting = v }
+    fileprivate func applyConnecting(_ v: Bool) {
+        isConnecting = v
+        if !v && playbackError == nil { hasRenderedVideo = true }
+    }
     fileprivate func applyPlaybackError(_ err: MPVPlaybackError) {
         isConnecting = false
+        hasRenderedVideo = false
         playbackError = err
         errorMessage = L(err.titleKey)
     }
@@ -138,7 +157,10 @@ public final class MPVPlayer: ObservableObject {
     fileprivate func applyHwdecCurrent(_ v: String) { hwdecCurrent = v }
     fileprivate func applyVideoWidth(_ v: Int) {
         videoWidth = v
-        if v > 0 && isConnecting { isConnecting = false }
+        if v > 0 {
+            if isConnecting { isConnecting = false }
+            if !hasRenderedVideo { hasRenderedVideo = true }
+        }
     }
     fileprivate func applyVideoHeight(_ v: Int) { videoHeight = v }
     fileprivate func applyIsHDR(_ v: Bool) { isHDR = v }
@@ -165,12 +187,14 @@ private final nonisolated class MPVCore: @unchecked Sendable {
     private var mpv: OpaquePointer?
     private var retained: Unmanaged<MPVCore>?
     private var isDisposed = false
-    private var pendingLoad: (url: URL, startAt: TimeInterval, isLive: Bool)?
+    private var pendingLoad: (url: URL, startAt: TimeInterval, isLive: Bool, muted: Bool)?
     private weak var owner: MPVPlayer?
 
     private var lastPositionPublishAt: CFTimeInterval = 0
     private var recentErrorLogs: [String] = []
     private var currentLoadIsLive = false
+    private var currentLoadMuted = false
+    private var currentLoadStopped = true
     private var currentLoadRenderedMedia = false
 
     func bind(owner: MPVPlayer) {
@@ -196,19 +220,19 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         stateLock.unlock()
 
         if let queued {
-            load(queued.url, startAt: queued.startAt, isLive: queued.isLive)
+            load(queued.url, startAt: queued.startAt, isLive: queued.isLive, muted: queued.muted)
         }
     }
 
-    func load(_ url: URL, startAt seconds: TimeInterval, isLive: Bool) {
-        NSLog("MPVPlayer: loading %@ startAt=%f isLive=%d", url.absoluteString, seconds, isLive ? 1 : 0)
+    func load(_ url: URL, startAt seconds: TimeInterval, isLive: Bool, muted: Bool) {
+        NSLog("MPVPlayer: loading %@ startAt=%f isLive=%d muted=%d", url.absoluteString, seconds, isLive ? 1 : 0, muted ? 1 : 0)
         stateLock.lock()
         if isDisposed {
             stateLock.unlock()
             return
         }
         if mpv == nil {
-            pendingLoad = (url, seconds, isLive)
+            pendingLoad = (url, seconds, isLive, muted)
             stateLock.unlock()
             return
         }
@@ -218,7 +242,26 @@ private final nonisolated class MPVCore: @unchecked Sendable {
             guard let self, let handle = self.activeHandle() else { return }
             self.recentErrorLogs.removeAll()
             self.currentLoadIsLive = isLive
+            self.currentLoadMuted = muted
+            self.currentLoadStopped = false
             self.currentLoadRenderedMedia = false
+
+            // Fast startup tuning for Live TV vs full track probing for VOD movies/series
+            if isLive {
+                _ = mpv_set_property_string(handle, "demuxer-lavf-probesize", "1048576")
+                _ = mpv_set_property_string(handle, "demuxer-lavf-analyzeduration", "1.2")
+                _ = mpv_set_property_string(handle, "cache-pause-initial", "no")
+                _ = mpv_set_property_string(handle, "cache-pause-wait", "0.5")
+            } else {
+                _ = mpv_set_property_string(handle, "demuxer-lavf-probesize", "5000000")
+                _ = mpv_set_property_string(handle, "demuxer-lavf-analyzeduration", "5")
+                _ = mpv_set_property_string(handle, "cache-pause-initial", "yes")
+                _ = mpv_set_property_string(handle, "cache-pause-wait", "1")
+            }
+
+            var muteFlag: CInt = muted ? 1 : 0
+            _ = mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
+
             // mpv 0.38+ loadfile syntax: loadfile <url> <flags> [<index> [<options>]]
             var tokens = ["loadfile", url.absoluteString, "replace"]
             if seconds > 1.0 {
@@ -232,6 +275,31 @@ private final nonisolated class MPVCore: @unchecked Sendable {
             _ = mpv_command(handle, &argv)
             var flag: CInt = 0
             _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        pendingLoad = nil
+        stateLock.unlock()
+
+        queue.async { [weak self] in
+            guard let self, let handle = self.activeHandle() else { return }
+            self.currentLoadStopped = true
+            self.currentLoadRenderedMedia = false
+            self.recentErrorLogs.removeAll()
+            var muteFlag: CInt = 1
+            _ = mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &muteFlag)
+            "stop".withCString { _ = mpv_command_string(handle, $0) }
+        }
+    }
+
+    func setMuted(_ muted: Bool) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.activeHandle() else { return }
+            self.currentLoadMuted = muted
+            var flag: CInt = muted ? 1 : 0
+            _ = mpv_set_property(handle, "mute", MPV_FORMAT_FLAG, &flag)
         }
     }
 
@@ -432,6 +500,7 @@ private final nonisolated class MPVCore: @unchecked Sendable {
         case MPV_EVENT_PROPERTY_CHANGE:
             publishProperty(handle: handle, replyId: ev.reply_userdata)
         case MPV_EVENT_PLAYBACK_RESTART:
+            guard !currentLoadStopped else { return }
             currentLoadRenderedMedia = true
             notifyOwner { $0.applyConnecting(false) }
         case MPV_EVENT_LOG_MESSAGE:
@@ -455,6 +524,7 @@ private final nonisolated class MPVCore: @unchecked Sendable {
                 #endif
             }
         case MPV_EVENT_END_FILE:
+            guard !currentLoadStopped else { return }
             if let data = ev.data {
                 let end = data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
                 if end.reason == MPV_END_FILE_REASON_ERROR {
@@ -556,6 +626,7 @@ private final nonisolated class MPVCore: @unchecked Sendable {
     private func publishProperty(handle: OpaquePointer, replyId: UInt64) {
         switch replyId {
         case 1:
+            if currentLoadIsLive && currentLoadMuted { return }
             var v: Double = 0
             _ = mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &v)
             let now = CACurrentMediaTime()

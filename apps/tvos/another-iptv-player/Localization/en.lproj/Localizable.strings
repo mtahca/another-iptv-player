@@ -497,3 +497,11 @@
 "tv.playback.err.generic.detail" = "An unexpected error occurred while loading this stream.";
 "tv.playback.retry" = "Retry";
 "tv.playback.next_channel" = "Next Channel";
+"tv.settings.player.section" = "Player & Channel Switching";
+"tv.settings.preload_next.title" = "Preload Next Channel (Instant Zap)";
+"tv.settings.preload_next.desc" = "Keeps the next channel warmed up in the background for instant switching. Requires an IPTV provider with at least 2 simultaneous connections.";
+"tv.settings.auto_skip.title" = "Auto-Skip Broken Channels";
+"tv.settings.auto_skip.desc" = "Automatically skips channels with source errors (404, empty stream, or timeout) and moves to the next working channel.";
+"tv.playback.auto_skip_toast" = "%@ unavailable — skipping to next channel…";
+"tv.playback.preload_ready" = "Instant Zap Ready";
+"tv.playback.preload_limit_paused" = "Server rejected 2nd connection — preloading paused";

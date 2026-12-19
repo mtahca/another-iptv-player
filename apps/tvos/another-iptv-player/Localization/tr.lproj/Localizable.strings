@@ -497,3 +497,11 @@
 "tv.playback.err.generic.detail" = "Kanal yüklenirken beklenmeyen bir hata oluştu.";
 "tv.playback.retry" = "Tekrar Dene";
 "tv.playback.next_channel" = "Sonraki Kanal";
+"tv.settings.player.section" = "Oynatıcı ve Kanal Geçişi";
+"tv.settings.preload_next.title" = "Sıradaki Kanalı Ön Yükle (Anında Geçiş)";
+"tv.settings.preload_next.desc" = "Arka planda sıradaki kanalı hazır tutarak anında kanal geçişi sağlar. Sağlayıcınızın en az 2 eşzamanlı bağlantı desteklemesi gerekir.";
+"tv.settings.auto_skip.title" = "Hatalı Kanalları Otomatik Atla";
+"tv.settings.auto_skip.desc" = "Yayın kaynağı hatası (404, boş akış veya zaman aşımı) veren kanalları atlayıp sıradaki çalışan kanala geçer.";
+"tv.playback.auto_skip_toast" = "%@ açılmadı — sıradaki kanala geçiliyor…";
+"tv.playback.preload_ready" = "Anında Geçiş Hazır";
+"tv.playback.preload_limit_paused" = "Sunucu 2. bağlantıyı reddetti — ön yükleme duraklatıldı";

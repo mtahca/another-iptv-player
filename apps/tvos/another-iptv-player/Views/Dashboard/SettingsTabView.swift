@@ -7,6 +7,8 @@ struct SettingsTabView: View {
     @EnvironmentObject private var contentStore: PlaylistContentStore
     @ObservedObject private var excludedHistoryStore = ContinueWatchingExcludedCategoryStore.shared
     @ObservedObject private var epgService = TVEPGService.shared
+    @AppStorage("tv_preload_next_channel") private var preloadNextChannel: Bool = true
+    @AppStorage("tv_auto_skip_broken_channels") private var autoSkipBrokenChannels: Bool = true
 
     @State private var customXMLTVInput: String = TVEPGService.shared.customXMLTVURL
     @State private var filterAdultContent: Bool
@@ -41,6 +43,26 @@ struct SettingsTabView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                }
+            }
+
+            Section(L("tv.settings.player.section")) {
+                Toggle(isOn: $preloadNextChannel) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L("tv.settings.preload_next.title"))
+                        Text(L("tv.settings.preload_next.desc"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(isOn: $autoSkipBrokenChannels) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L("tv.settings.auto_skip.title"))
+                        Text(L("tv.settings.auto_skip.desc"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 

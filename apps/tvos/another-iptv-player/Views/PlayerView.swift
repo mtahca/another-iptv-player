@@ -43,7 +43,13 @@ struct PlayableItem: Identifiable, Hashable {
 }
 
 struct PlayerView: View {
-    @StateObject private var player = MPVPlayer()
+    @StateObject private var playerA = MPVPlayer()
+    @StateObject private var playerB = MPVPlayer()
+    @State private var activeSlot: Int = 0
+
+    @AppStorage("tv_preload_next_channel") private var preloadNextChannel: Bool = true
+    @AppStorage("tv_auto_skip_broken_channels") private var autoSkipBrokenChannels: Bool = true
+
     @ObservedObject private var epgService = TVEPGService.shared
     @ObservedObject private var epgMappingStore = TVEPGMappingStore.shared
     @ObservedObject private var contentStore = PlaylistContentStore.shared
@@ -63,6 +69,14 @@ struct PlayerView: View {
     @State private var zapperBannerVisible = false
     @State private var hideTask: Task<Void, Never>?
     @State private var zapperHideTask: Task<Void, Never>?
+    @State private var preloadTask: Task<Void, Never>?
+    @State private var preloadedIndex: Int?
+    @State private var preloadPausedByAuthLimit = false
+    @State private var zapDirection: Int = 1
+    @State private var brokenIndices: Set<Int> = []
+    @State private var consecutiveAutoSkips: Int = 0
+    @State private var standbySkipAttempts: Int = 0
+
     @State private var showDebug = false
     @State private var showSettings = false
     @State private var showChannelList = false
@@ -73,6 +87,12 @@ struct PlayerView: View {
     @State private var saveHistoryTimer: Timer?
 
     @FocusState private var focusedControl: PlayerControl?
+
+    private var player: MPVPlayer { activeSlot == 0 ? playerA : playerB }
+    private var standbyPlayer: MPVPlayer { activeSlot == 0 ? playerB : playerA }
+    private var isPreloadReady: Bool {
+        isLiveStream && preloadNextChannel && preloadedIndex != nil && standbyPlayer.hasRenderedVideo && standbyPlayer.playbackError == nil
+    }
 
     private let isInteractive: Bool
     private let onMinimizeToMenu: (() -> Void)?
@@ -148,12 +168,29 @@ struct PlayerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            MPVVideoSurfaceView(
-                player: player,
-                streamFPS: player.streamFPS,
-                videoWidth: player.videoWidth,
-                videoHeight: player.videoHeight
-            )
+            ZStack {
+                MPVVideoSurfaceView(
+                    player: playerA,
+                    streamFPS: playerA.streamFPS,
+                    videoWidth: playerA.videoWidth,
+                    videoHeight: playerA.videoHeight,
+                    isActiveDisplay: activeSlot == 0
+                )
+                .ignoresSafeArea()
+                .zIndex(activeSlot == 0 ? 2 : 1)
+
+                if isLiveStream && (preloadNextChannel || activeSlot == 1) {
+                    MPVVideoSurfaceView(
+                        player: playerB,
+                        streamFPS: playerB.streamFPS,
+                        videoWidth: playerB.videoWidth,
+                        videoHeight: playerB.videoHeight,
+                        isActiveDisplay: activeSlot == 1
+                    )
+                    .ignoresSafeArea()
+                    .zIndex(activeSlot == 1 ? 2 : 1)
+                }
+            }
             .ignoresSafeArea()
 
             // Fullscreen Siri Remote focus receiver (clickpad + touch surface swipes).
@@ -231,13 +268,18 @@ struct PlayerView: View {
                     onSelect: { idx in
                         showChannelList = false
                         if let newItems = drawerItems {
+                            stopStandbyPreload()
+                            brokenIndices.removeAll()
+                            consecutiveAutoSkips = 0
                             items = newItems
                             activeCategoryId = drawerCategoryId
                             drawerItems = nil
                             drawerCategoryId = nil
-                            load(index: idx, showFullControls: false)
+                            load(index: idx, showFullControls: false, allowInstantSwap: false)
                         } else if idx != currentIndex {
-                            load(index: idx, showFullControls: false)
+                            consecutiveAutoSkips = 0
+                            brokenIndices.remove(idx)
+                            load(index: idx, showFullControls: false, allowInstantSwap: true)
                         } else {
                             restoreFullscreenFocus()
                         }
@@ -324,6 +366,9 @@ struct PlayerView: View {
         .onDisappear {
             hideTask?.cancel()
             zapperHideTask?.cancel()
+            preloadTask?.cancel()
+            playerA.stop()
+            playerB.stop()
             saveHistoryTimer?.invalidate()
             saveHistoryTimer = nil
             saveWatchHistory()
@@ -333,14 +378,24 @@ struct PlayerView: View {
             if active {
                 showZapperBanner()
                 restoreFullscreenFocus()
+                scheduleNextChannelPreload()
             } else {
                 hideTask?.cancel()
                 zapperHideTask?.cancel()
+                stopStandbyPreload()
                 controlsVisible = false
                 zapperBannerVisible = false
                 showCategoryList = false
                 showChannelList = false
                 focusedControl = nil
+            }
+        }
+        .onChange(of: preloadNextChannel) { _, enabled in
+            if !enabled {
+                stopStandbyPreload()
+            } else if isInteractive && isLiveStream && player.hasRenderedVideo {
+                preloadPausedByAuthLimit = false
+                scheduleNextChannelPreload()
             }
         }
         .onPlayPauseCommand {
@@ -390,6 +445,21 @@ struct PlayerView: View {
         }
         .onChange(of: player.subtitleTracks) { _, _ in
             applyTrackPreferencesIfNeeded()
+        }
+        .onChange(of: player.hasRenderedVideo) { _, rendered in
+            if rendered {
+                consecutiveAutoSkips = 0
+                brokenIndices.remove(currentIndex)
+                scheduleNextChannelPreload()
+            }
+        }
+        .onChange(of: player.playbackError) { _, err in
+            guard let err else { return }
+            handleActivePlaybackError(err)
+        }
+        .onChange(of: standbyPlayer.playbackError) { _, err in
+            guard let err else { return }
+            handleStandbyPlaybackError(err)
         }
     }
 
@@ -566,44 +636,189 @@ struct PlayerView: View {
         }
     }
 
-    // MARK: - Queue navigation
+    // MARK: - Queue navigation, Dual-Deck Preloading & Auto-Skip
+
+    private func nextCandidateIndex(from baseIndex: Int, direction: Int) -> Int {
+        guard items.count > 1 else { return baseIndex }
+        let step = direction >= 0 ? 1 : -1
+        if isLiveStream && autoSkipBrokenChannels && !brokenIndices.isEmpty {
+            for offset in 1...items.count {
+                let candidate = (baseIndex + step * offset + items.count * 2) % items.count
+                if !brokenIndices.contains(candidate) {
+                    return candidate
+                }
+            }
+        }
+        return (baseIndex + step + items.count) % items.count
+    }
 
     private func playPrevious(showFullControls: Bool = true) {
         guard canGoPrevious else { return }
+        zapDirection = -1
         let target: Int
         if isLiveStream && items.count > 1 {
-            target = (currentIndex - 1 + items.count) % items.count
+            target = nextCandidateIndex(from: currentIndex, direction: -1)
         } else {
             target = currentIndex - 1
         }
-        load(index: target, showFullControls: showFullControls)
+        load(index: target, showFullControls: showFullControls, allowInstantSwap: true)
     }
 
     private func playNext(showFullControls: Bool = true) {
         guard canGoNext else { return }
+        zapDirection = 1
         let target: Int
         if isLiveStream && items.count > 1 {
-            target = (currentIndex + 1) % items.count
+            target = nextCandidateIndex(from: currentIndex, direction: 1)
         } else {
             target = currentIndex + 1
         }
-        load(index: target, showFullControls: showFullControls)
+        load(index: target, showFullControls: showFullControls, allowInstantSwap: true)
     }
 
-    private func load(index: Int, showFullControls: Bool) {
+    private func load(index: Int, showFullControls: Bool, allowInstantSwap: Bool = true) {
+        preloadTask?.cancel()
+        preloadTask = nil
+        standbySkipAttempts = 0
+
+        let canSwapNow = allowInstantSwap
+            && isLiveStream
+            && preloadNextChannel
+            && preloadedIndex == index
+            && standbyPlayer.playbackError == nil
+            && (standbyPlayer.hasRenderedVideo || standbyPlayer.isConnecting)
+
         saveWatchHistory()
-        currentIndex = index
-        hasAppliedTrackPreferences = false
-        if onClosePlayer != nil {
-            TVPlaybackCoordinator.shared.updateNowPlaying(item: currentItem)
+
+        if canSwapNow {
+            // Instant A/B deck swap! Close outgoing TCP socket immediately and unmute preloaded deck.
+            let outgoing = player
+            let incoming = standbyPlayer
+            outgoing.setMuted(true)
+            outgoing.stop()
+            incoming.setMuted(false)
+            activeSlot = (activeSlot == 0) ? 1 : 0
+            preloadedIndex = nil
+            currentIndex = index
+            hasAppliedTrackPreferences = false
+            if onClosePlayer != nil {
+                TVPlaybackCoordinator.shared.updateNowPlaying(item: currentItem)
+            }
+            applyTrackPreferencesIfNeeded()
+            prefetchEPGAroundCurrent()
+            if player.hasRenderedVideo {
+                consecutiveAutoSkips = 0
+                brokenIndices.remove(currentIndex)
+                scheduleNextChannelPreload()
+            }
+        } else {
+            stopStandbyPreload()
+            currentIndex = index
+            hasAppliedTrackPreferences = false
+            if onClosePlayer != nil {
+                TVPlaybackCoordinator.shared.updateNowPlaying(item: currentItem)
+            }
+            player.load(
+                currentItem.url,
+                startAt: resumeStartSeconds(for: currentItem),
+                isLive: isLiveStream,
+                muted: false
+            )
+            prefetchEPGAroundCurrent()
         }
-        player.load(currentItem.url, startAt: resumeStartSeconds(for: currentItem), isLive: isLiveStream)
-        prefetchEPGAroundCurrent()
+
         if showFullControls {
             presentControls()
         } else {
             showZapperBanner()
             restoreFullscreenFocus()
+        }
+    }
+
+    private func stopStandbyPreload() {
+        preloadTask?.cancel()
+        preloadTask = nil
+        preloadedIndex = nil
+        standbyPlayer.stop()
+    }
+
+    private func scheduleNextChannelPreload() {
+        preloadTask?.cancel()
+        preloadTask = nil
+        guard isInteractive,
+              isLiveStream,
+              preloadNextChannel,
+              !preloadPausedByAuthLimit,
+              items.count > 1,
+              player.hasRenderedVideo,
+              player.playbackError == nil else {
+            return
+        }
+
+        let targetIdx = nextCandidateIndex(from: currentIndex, direction: zapDirection)
+        guard targetIdx != currentIndex else { return }
+        if preloadedIndex == targetIdx && (standbyPlayer.hasRenderedVideo || standbyPlayer.isConnecting) {
+            return
+        }
+
+        let targetURL = items[targetIdx].url
+        preloadTask = Task { @MainActor in
+            // Short settle delay so the outgoing stream's TCP connection closes cleanly first.
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled,
+                  isInteractive,
+                  isLiveStream,
+                  preloadNextChannel,
+                  !preloadPausedByAuthLimit else { return }
+            preloadedIndex = targetIdx
+            standbyPlayer.load(targetURL, startAt: 0, isLive: true, muted: true)
+        }
+    }
+
+    private func handleActivePlaybackError(_ err: MPVPlaybackError) {
+        guard isInteractive, isLiveStream else { return }
+        let isSkippableSourceError = (err.origin == .streamSource) && (err.titleKey != "tv.playback.err.auth.title")
+        guard isSkippableSourceError else { return }
+
+        brokenIndices.insert(currentIndex)
+
+        let maxSkips = min(max(items.count - 1, 0), 5)
+        guard autoSkipBrokenChannels, items.count > 1, consecutiveAutoSkips < maxSkips else { return }
+
+        consecutiveAutoSkips += 1
+        TVToastCenter.shared.show(
+            icon: "forward.fill",
+            message: L("tv.playback.auto_skip_toast", currentItem.title)
+        )
+        if zapDirection >= 0 {
+            playNext(showFullControls: false)
+        } else {
+            playPrevious(showFullControls: false)
+        }
+    }
+
+    private func handleStandbyPlaybackError(_ err: MPVPlaybackError) {
+        guard let failedIdx = preloadedIndex else { return }
+        // If provider rejected the 2nd simultaneous connection (401/403), pause preloading cleanly.
+        if err.titleKey == "tv.playback.err.auth.title" {
+            preloadPausedByAuthLimit = true
+            stopStandbyPreload()
+            TVToastCenter.shared.show(
+                icon: "exclamationmark.shield.fill",
+                message: L("tv.playback.preload_limit_paused")
+            )
+            return
+        }
+
+        // Source error on standby channel (404 / empty / timeout): mark broken & preload the next working channel!
+        if err.origin == .streamSource {
+            brokenIndices.insert(failedIdx)
+            preloadedIndex = nil
+            standbyPlayer.stop()
+            if autoSkipBrokenChannels && standbySkipAttempts < 4 {
+                standbySkipAttempts += 1
+                scheduleNextChannelPreload()
+            }
         }
     }
 
@@ -770,6 +985,19 @@ struct PlayerView: View {
                                 .font(.callout.monospacedDigit().weight(.medium))
                                 .foregroundStyle(.white.opacity(0.72))
                         }
+
+                        if isPreloadReady {
+                            HStack(spacing: 5) {
+                                Image(systemName: "bolt.fill")
+                                    .font(.system(size: 12, weight: .bold))
+                                Text(L("tv.playback.preload_ready"))
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.green.opacity(0.16), in: Capsule())
+                        }
                     }
 
                     Text(currentItem.title)
@@ -883,7 +1111,9 @@ struct PlayerView: View {
 
             HStack(spacing: 18) {
                 Button {
-                    load(index: currentIndex, showFullControls: false)
+                    brokenIndices.remove(currentIndex)
+                    consecutiveAutoSkips = 0
+                    load(index: currentIndex, showFullControls: false, allowInstantSwap: false)
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "arrow.clockwise")
@@ -1798,17 +2028,21 @@ struct MPVVideoSurfaceView: UIViewRepresentable {
     let streamFPS: Double
     let videoWidth: Int
     let videoHeight: Int
+    var isActiveDisplay: Bool = true
 
     func makeUIView(context: Context) -> MPVVideoView {
-        MPVVideoView(player: player)
+        MPVVideoView(player: player, isActiveDisplay: isActiveDisplay)
     }
 
     func updateUIView(_ uiView: MPVVideoView, context: Context) {
-        uiView.updateDisplayCriteria(
-            refreshRate: streamFPS,
-            width: videoWidth,
-            height: videoHeight
-        )
+        uiView.isActiveDisplay = isActiveDisplay
+        if isActiveDisplay {
+            uiView.updateDisplayCriteria(
+                refreshRate: streamFPS,
+                width: videoWidth,
+                height: videoHeight
+            )
+        }
     }
 
     /// Runs synchronously when SwiftUI removes the view from the hierarchy.
